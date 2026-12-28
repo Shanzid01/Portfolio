@@ -1,0 +1,85 @@
+# Shanzid Shaiham
+
+> Senior Software Engineer (IC4) at NVIDIA based in Toronto, Canada, building AI/ML evaluation, validation, and developer infrastructure for NVIDIA's Alpamayo autonomous vehicles. Previously founded niftymints (500k+ visitors, 10k+ users) and worked at Ubisoft Montréal on world-building tools.
+
+## Summary
+
+Shanzid Shaiham is a full-stack and infrastructure-focused Senior Software Engineer who specializes in making software fast, lean, and delightful to use. At NVIDIA (promoted twice from IC2 to IC4 since Feb 2023), he has led technical architecture and cross-org initiatives spanning distributed Go/Temporal/Kubernetes validation platforms, Python/DuckDB analytical services over tens of millions of evaluation metrics, ML platform SDKs, high-performance React/TypeScript visualization tools, and applied AI / agentic engineering workflows.
+
+## Experience
+
+### NVIDIA — Senior Software Engineer (IC4), Feb 2023–Present
+Building ML evaluation, validation, and AI infrastructure for Autonomous Vehicles (promoted twice: IC2 → IC4).
+
+- **Perception Model Validation Platform — Technical Lead (2026–Present):**
+  - Led migration of AV Perception determinism evaluation off NVIDIA's legacy ML workflow platform, driving architecture, cross-org buy-in (Perception, test-platform, and infrastructure teams), and implementation.
+  - Delivered the Go, Temporal, Kubernetes, and AWS platform from pilot to production in three months at feature parity plus new capabilities.
+  - Achieved 2× faster runs with 65% less CPU, 59% less memory, and 90% less idle compute while improving scalability.
+  - Root-caused and fixed shared-code bugs responsible for ~85% of org-wide replay timeouts, eliminating multi-hour CPU+GPU worker stalls across hundreds of daily runs.
+  - Designed the team's agentic development workflow (shared agent rules, CI-enforced deterministic checks, and a sandboxed, credential-isolated AI code-review gate in CI), later adopted by sister teams.
+
+- **AV Model Evaluation Platform — Technical Lead (2025–Present):**
+  - One of three co-owners for architecture, performance, infrastructure, and operations, scaling from zero to hundreds of engineers evaluating [NVIDIA's Alpamayo](https://www.nvidia.com/en-us/solutions/autonomous-vehicles/alpamayo/) AV models and releases daily.
+  - Designed and built the core Python/DuckDB data service on S3, PostgreSQL, and Terraform/AWS with queued query execution and shared caching, serving interactive queries across tens of millions of evaluation metrics.
+  - Led observability and developer tooling (Grafana/Sentry alerting, analytics, benchmarking, preview environments, CI/CD), cutting median CI time from 23 minutes to 5.5 minutes.
+  - Built applied AI operations tooling, including an autonomous on-call alert triage and patching agent that reduced median triage-to-fix time from ~1 hour to ~8 minutes.
+
+- **MagLev ML Platform SDK & Developer Tooling (2024–2025):**
+  - Co-architected NVIDIA AV's standard Python SDK for [MagLev](https://www.usenix.org/conference/opml20/presentation/farabet) and owned its pluggable authentication layer.
+  - Built CI, feature-parity and end-to-end test suites, protobuf validation, auto-generated API docs, and automated package releases for the AV Python SDK and CLI.
+  - Co-led the AV org's on-prem to cloud Weights & Biases migration across W&B, AV engineering, IT, Security, and Finance, saving ~$250k/year in infrastructure and licensing costs.
+
+- **DriveDebugger — Forward-Deployed Technical Lead (2023–2024):**
+  - Led a 4-engineer SWAT team onboarding AV teams to DriveDebugger, the org's primary sensor visualization tool.
+  - Embedded directly with AV engineers in test vehicles to observe workflows firsthand and build full-stack cloud and in-car debugging features.
+  - Improved React/TypeScript UI and Go backend performance, including cutting cloud video bitrate by ~65% while raising playback resolution with adaptive streaming.
+  - Built one of the org's first Retrieval-Augmented Generation (RAG) agents to generate custom visualizations.
+
+### Earlier Experience
+
+- **[niftymints](https://niftymints.art) — Founder (2022–2023):** Bootstrapped a no-code NFT/Web3 SaaS platform from undergraduate research at McGill University to 500k+ visitors, 10,000+ registered artists, and 350,000+ published NFTs (TypeScript, Vue, Node.js, Firebase).
+- **NVIDIA — Software Engineering Intern, 2× (2021–2022):** Built MagLev ML platform web UI features, petabyte-scale data visualization integrations, browser auth cookie hardening (3,000+ users), Go backend migrations from C++, and mentored 3 interns.
+- **[Ubisoft Montréal](https://montreal.ubisoft.com/en/) — Tools Programmer, Intern then Part-Time (2020–2021):** Built world-building and map-editor UI/tooling for TG Atlas behind the Far Cry and Assassin's Creed games (TypeScript, Vue), accelerating a proprietary feature-ordering algorithm by ~30%.
+- **[Early Projects](https://github.com/Shanzid01?tab=repositories) (2014–2019):** Built Android and web apps, custom FPV quadcopters, and [TensorFlow YOLO object detection](https://github.com/Shanzid01/YOLO-demo) experiments.
+
+## Education
+
+- **McGill University (2019–2022):** Bachelor's in Computer Science and Statistics (Machine Learning focus), CGPA 3.81/4.00.
+
+## Technical Focus
+
+- **Languages:** Go, Python, TypeScript, JavaScript, SQL
+- **Infrastructure & Data:** Kubernetes, Temporal, AWS, Terraform, DuckDB, PostgreSQL, S3, CI/CD, Grafana, Sentry, Cloudflare Pages/Workers
+- **Frontend & Product:** React, Vue, Web Performance, Accessibility, Design Systems, Data Visualization
+- **Applied AI:** Agentic developer workflows, automated CI review gates, on-call triage agents, RAG tooling, ML evaluation systems
+
+## Colleague Endorsements
+
+> "Folks tend to go to managers to get things done, but when managers need to get something done, they go to Shanzid."
+> — Hong Cao, Engineering Manager, NVIDIA
+
+> "He directly drove important user experience improvements and technology innovations that will be leveraged for years to come."
+> — Kabriel Robichaux, Director of Engineering, NVIDIA
+
+> "...has a knack of surprising you with wins out of the blue."
+> — Anup Bishnoi, Senior Engineering Manager, NVIDIA
+
+## Outside Work
+
+Based in Toronto, Canada. Outside work, Shanzid spends time playing with his two cats, keeping up with the stock market, and going on long walks exploring Toronto.
+
+## Links
+
+For interesting engineering problems, collaborations, or opportunities, contact [hello@shanzid.com](mailto:hello@shanzid.com).
+
+- [Website](https://shanzid.com/)
+- [Résumé (PDF)](https://shanzid.com/resume)
+- [GitHub](https://github.com/Shanzid01)
+- [LinkedIn](https://www.linkedin.com/in/shanzid01/)
+- [X (Twitter)](https://x.com/shanzid01)
+- [Request an NVIDIA Referral](https://shanzid01.fillout.com/nvidia-referral)
+- [Email](mailto:hello@shanzid.com)
+
+---
+
+Last updated: __BUILD_DATE__ (commit [__COMMIT_SHA__](__COMMIT_HREF__))
