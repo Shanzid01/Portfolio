@@ -1,0 +1,540 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { signMediaPath } from '../_auth';
+import { onRequestGet as latelyGet } from '../lately';
+import { onRequestGet as mediaGet } from '../media/[id]';
+
+type FetchMock = ReturnType<typeof vi.fn>;
+
+const SAME_ORIGIN_HEADERS: HeadersInit = {
+  'Sec-Fetch-Site': 'same-origin',
+  'Sec-Fetch-Mode': 'cors',
+  Referer: 'https://shanzid.com/',
+};
+
+function makeContext(
+  params: Record<string, string>,
+  env: { ICLOUD_ALBUM_TOKEN?: string },
+  url = 'https://shanzid.com/api/lately',
+  headers: HeadersInit = SAME_ORIGIN_HEADERS,
+) {
+  return {
+    params,
+    env,
+    request: new Request(url, { headers }),
+  } as unknown as Parameters<typeof mediaGet>[0];
+}
+
+function makeFakeEdgeCache(injectEdgeHeaders = false): Cache {
+  const store = new Map<string, { body: Uint8Array; status: number; headers: Array<[string, string]> }>();
+  return {
+    match: async (req: RequestInfo | URL) => {
+      const key = typeof req === 'string' ? req : req instanceof URL ? req.toString() : req.url;
+      const found = store.get(key);
+      if (!found) return undefined;
+      const headers = new Headers(found.headers);
+      if (injectEdgeHeaders) {
+        headers.set('Age', '7200');
+        headers.set('CF-Cache-Status', 'HIT');
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(found.body.slice());
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: found.status, headers });
+    },
+    put: async (req: RequestInfo | URL, res: Response) => {
+      const key = typeof req === 'string' ? req : req instanceof URL ? req.toString() : req.url;
+      const body = new Uint8Array(await res.arrayBuffer());
+      store.set(key, { body, status: res.status, headers: Array.from(res.headers.entries()) });
+    },
+  } as unknown as Cache;
+}
+
+function ascii(text: string): number[] {
+  return Array.from(text, (c) => c.charCodeAt(0));
+}
+
+function u32be(v: number): number[] {
+  return [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff];
+}
+
+function mp4Box(type: string, payload: number[]): number[] {
+  return [...u32be(payload.length + 8), ...ascii(type), ...payload];
+}
+
+function makeJpegWithExif(secretText: string): Uint8Array {
+  const payload = ascii(`Exif\0\0${secretText}`);
+  const len = payload.length + 2;
+  return new Uint8Array([
+    0xff, 0xd8,
+    0xff, 0xe1, (len >> 8) & 0xff, len & 0xff, ...payload,
+    0xff, 0xda, 0x00, 0x04, 0x01, 0x02, 0xaa, 0xbb,
+    0xff, 0xd9,
+  ]);
+}
+
+function makePngWithExif(secretText: string): Uint8Array {
+  const chunk = (type: string, data: number[]) => [...u32be(data.length), ...ascii(type), ...data, 0, 0, 0, 0];
+  return new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ...chunk('IHDR', new Array(13).fill(1)),
+    ...chunk('eXIf', ascii(secretText)),
+    ...chunk('IDAT', [0x78, 0x9c, 0x63, 0x00]),
+    ...chunk('IEND', []),
+  ]);
+}
+
+function makeMp4WithGps(secretLocation: string): Uint8Array {
+  const ftyp = mp4Box('ftyp', [...ascii('mp42'), 0, 0, 0, 0, ...ascii('isom')]);
+  const mvhd = mp4Box('mvhd', new Array(24).fill(0));
+  const udta = mp4Box('udta', ascii(secretLocation));
+  const moov = mp4Box('moov', [...mvhd, ...udta]);
+  const mdat = mp4Box('mdat', ascii('VIDEO_STREAM_DATA_0123456789'));
+  return new Uint8Array([...ftyp, ...moov, ...mdat]);
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('GET /api/lately', () => {
+  it('blocks direct, cross-site, navigate, and spoofed-Referer requests with 403 while allowing Origin/Referer same-origin fallbacks', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const rejectedHeaders: HeadersInit[] = [
+      {},
+      { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors' },
+      { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'navigate' },
+      { 'Sec-Fetch-Site': 'same-origin', Referer: 'https://evil.example/' },
+      { Origin: 'https://shanzid.com.evil.example' },
+      { Referer: 'https://shanzid.com.evil.example/page' },
+    ];
+    for (const headers of rejectedHeaders) {
+      const res = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: 'tok' }, 'https://shanzid.com/api/lately', headers));
+      expect(res.status).toBe(403);
+    }
+
+    const originFallback = await latelyGet(makeContext({}, {}, 'https://shanzid.com/api/lately', { Origin: 'https://shanzid.com' }));
+    expect(originFallback.status).toBe(200);
+
+    const refererFallback = await latelyGet(
+      makeContext({}, {}, 'https://shanzid.com/api/lately', { Referer: 'https://shanzid.com/' }),
+    );
+    expect(refererFallback.status).toBe(200);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-icloud.com HTTP 330 X-Apple-MMe-Host redirects before leaking the album token', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const evilHost of ['evil.example', 'p01-sharedstreams.icloud.com.evil.example', '']) {
+      const fetchSpy = vi.fn(async () =>
+        new Response(null, { status: 330, headers: evilHost ? { 'X-Apple-MMe-Host': evilHost } : {} }),
+      );
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const res = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: 'SecretToken' }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ source: 'fallback', items: [] });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('bounds HTTP 330 redirect loops and falls back cleanly', async () => {
+    const fetchSpy = vi.fn(async () =>
+      new Response(null, { status: 330, headers: { 'X-Apple-MMe-Host': 'p99-sharedstreams.icloud.com' } }),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: 'LoopToken' }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ source: 'fallback', items: [] });
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('resolves photos and videos, shares cached manifest with /api/media, strips Age on warm feed hits, and busts cache on token rotation', async () => {
+    vi.stubGlobal('caches', { default: makeFakeEdgeCache(true) });
+    const jpegBytes = makeJpegWithExif('GPS_HIDDEN');
+    let webstreamCalls = 0;
+
+    const fetchSpy: FetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith('https://p01-sharedstreams.icloud.com/')) {
+        return new Response(null, { status: 330, headers: { 'X-Apple-MMe-Host': 'p42-sharedstreams.icloud.com' } });
+      }
+      if (url.endsWith('/webstream')) {
+        webstreamCalls++;
+        return Response.json({
+          photos: [
+            {
+              photoGuid: 'PHOTO_LANDSCAPE_01',
+              dateCreated: '2026-10-02T01:30:00Z',
+              caption: 'Evening walk',
+              derivatives: {
+                '1024': { checksum: 'chk_mid', width: 1024, height: 768 },
+                '2048': { checksum: 'chk_full', width: 2048, height: 1536 },
+              },
+            },
+            {
+              photoGuid: 'VIDEO_ASSET_02',
+              mediaAssetType: 'video',
+              dateCreated: '2026-10-03T12:00:00Z',
+              derivatives: {
+                PosterFrame: { checksum: 'chk_poster', width: 1080, height: 1920 },
+                '360p': { checksum: 'chk_vid360', width: 360, height: 640 },
+                '720p': { checksum: 'chk_vid720', width: 720, height: 1280 },
+              },
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/webasseturls')) {
+        return Response.json({
+          items: {
+            chk_full: { url_location: 'cvws.icloud-content.com', url_path: '/B/full.jpg' },
+            chk_mid: { url_location: 'cvws.icloud-content.com', url_path: '/B/mid.jpg' },
+            chk_poster: { url_location: 'cvws.icloud-content.com', url_path: '/B/poster.jpg' },
+            chk_vid720: { url_location: 'cvws.icloud-content.com', url_path: '/B/clip720.mp4' },
+          },
+        });
+      }
+      if (url === 'https://cvws.icloud-content.com/B/full.jpg') {
+        return new Response(jpegBytes, { status: 200, headers: { 'Content-Type': 'image/jpeg' } });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const res1 = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: 'TokenA' }));
+    const body1 = (await res1.json()) as { source: string; items: Array<Record<string, string | number>> };
+    expect(body1.source).toBe('icloud');
+    expect(body1.items).toHaveLength(2);
+    expect(body1.items[1]).toMatchObject({ id: 'PHOTO_LANDSCAPE_01', w: 2048, h: 1536, date: 'Oct 1, 2026', isoDate: '2026-10-01' });
+    expect(webstreamCalls).toBe(1);
+
+    const warmFeed = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: 'TokenA' }));
+    expect(warmFeed.headers.get('Cache-Control')).toBe('private, max-age=600');
+    expect(warmFeed.headers.get('Age')).toBeNull();
+    expect(webstreamCalls).toBe(1);
+
+    const mediaRes = await mediaGet(
+      makeContext({ id: 'PHOTO_LANDSCAPE_01' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, `https://shanzid.com${String(body1.items[1]!.src)}`, {}),
+    );
+    expect(mediaRes.status).toBe(200);
+    expect(webstreamCalls).toBe(1);
+
+    const rotatedFeed = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: 'TokenB' }));
+    expect(rotatedFeed.status).toBe(200);
+    expect(webstreamCalls).toBe(2);
+  });
+});
+
+describe('GET /api/media/[id]', () => {
+  function stubAlbumFetch(
+    upstreamUrl: string,
+    upstreamHandler: (url: string, init?: RequestInit) => Promise<Response>,
+    options: { isVideo?: boolean } = {},
+  ) {
+    const fetchSpy = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/webstream')) {
+        return Response.json({
+          photos: [
+            options.isVideo
+              ? {
+                  photoGuid: 'VIDEO_GUID_9999',
+                  mediaAssetType: 'video',
+                  derivatives: {
+                    PosterFrame: { checksum: 'chk_poster', width: 1080, height: 1920 },
+                    '720p': { checksum: 'chk_1', width: 720, height: 1280 },
+                  },
+                }
+              : {
+                  photoGuid: 'PHOTO_GUID_1234',
+                  derivatives: { '1536': { checksum: 'chk_1', width: 1536, height: 2048 } },
+                },
+          ],
+        });
+      }
+      if (url.endsWith('/webasseturls')) {
+        const parsed = new URL(upstreamUrl);
+        return Response.json({
+          items: {
+            chk_1: { url_location: parsed.host, url_path: parsed.pathname + parsed.search },
+            ...(options.isVideo
+              ? { chk_poster: { url_location: 'cvws.icloud-content.com', url_path: '/B/poster.jpg' } }
+              : {}),
+          },
+        });
+      }
+      return upstreamHandler(url, init);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    return fetchSpy;
+  }
+
+  async function signedUrl(id: string, kind: 'image' | 'video' = 'image', token = 'tok'): Promise<string> {
+    return `https://shanzid.com${await signMediaPath(id, kind, token)}`;
+  }
+
+  it('rejects bad id/kind (400) and missing token (503) without calling fetch', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    expect((await mediaGet(makeContext({ id: '../etc/passwd' }, { ICLOUD_ALBUM_TOKEN: 'tok' }))).status).toBe(400);
+    expect(
+      (await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, 'https://shanzid.com/api/media/PHOTO_GUID_1234?kind=exec'))).status,
+    ).toBe(400);
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, {}))).status).toBe(503);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects unsigned, tampered-sig, replayed-id/kind, tampered-exp, wrong-token, expired, and cross-site requests with 403', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const valid = new URL(await signedUrl('PHOTO_GUID_1234', 'image', 'tok'));
+    const origSig = valid.searchParams.get('sig')!;
+    const flippedSig = (origSig[0] === 'a' ? 'b' : 'a') + origSig.slice(1);
+
+    const tamperedSig = new URL(valid.toString());
+    tamperedSig.searchParams.set('sig', flippedSig);
+
+    const replayedKind = new URL(valid.toString());
+    replayedKind.searchParams.set('kind', 'video');
+
+    const modifiedExp = new URL(valid.toString());
+    modifiedExp.searchParams.set('exp', String(Number(valid.searchParams.get('exp')) - 1));
+
+    const farFutureExp = new URL(valid.toString());
+    farFutureExp.searchParams.set('exp', String(Math.floor(Date.now() / 1000) + 99999));
+
+    const expiredUrl = `https://shanzid.com${await signMediaPath('PHOTO_GUID_1234', 'image', 'tok', 1_000_000_000_000)}`;
+
+    const cases: Array<[string, string, string, HeadersInit?]> = [
+      ['PHOTO_GUID_1234', 'tok', 'https://shanzid.com/api/media/PHOTO_GUID_1234'],
+      ['PHOTO_GUID_1234', 'tok', tamperedSig.toString()],
+      ['OTHER_GUID_5678', 'tok', valid.toString()],
+      ['PHOTO_GUID_1234', 'tok', replayedKind.toString()],
+      ['PHOTO_GUID_1234', 'tok', modifiedExp.toString()],
+      ['PHOTO_GUID_1234', 'tok', farFutureExp.toString()],
+      ['PHOTO_GUID_1234', 'wrong_token', valid.toString()],
+      ['PHOTO_GUID_1234', 'tok', expiredUrl],
+      ['PHOTO_GUID_1234', 'tok', valid.toString(), { 'Sec-Fetch-Site': 'cross-site' }],
+    ];
+
+    for (const [id, token, url, headers] of cases) {
+      const res = await mediaGet(makeContext({ id }, { ICLOUD_ALBUM_TOKEN: token }, url, headers));
+      expect(res.status).toBe(403);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('strips EXIF/GPS from JPEG and PNG streams served as octet-stream and sets sandbox CSP', async () => {
+    const jpegWithSecret = makeJpegWithExif('HOME_GPS_SECRET');
+    stubAlbumFetch('https://cvws.icloud-content.com/B/photo.jpg', async (_url, init) => {
+      expect(init?.redirect).toBe('manual');
+      return new Response(jpegWithSecret, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+    });
+
+    const jpgRes = await mediaGet(
+      makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, await signedUrl('PHOTO_GUID_1234')),
+    );
+    expect(jpgRes.status).toBe(200);
+    expect(jpgRes.headers.get('Content-Type')).toBe('image/jpeg');
+    expect(jpgRes.headers.get('Content-Security-Policy')).toBe("default-src 'none'; sandbox");
+    expect(new TextDecoder('latin1').decode(new Uint8Array(await jpgRes.arrayBuffer()))).not.toContain('HOME_GPS_SECRET');
+
+    const pngWithSecret = makePngWithExif('PNG_GPS_SECRET');
+    stubAlbumFetch('https://cvws.icloud-content.com/B/shot.png', async () =>
+      new Response(pngWithSecret, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }),
+    );
+    const pngRes = await mediaGet(
+      makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, await signedUrl('PHOTO_GUID_1234')),
+    );
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get('Content-Type')).toBe('image/png');
+    expect(new TextDecoder('latin1').decode(new Uint8Array(await pngRes.arrayBuffer()))).not.toContain('PNG_GPS_SECRET');
+  });
+
+  it('scrubs MP4 GPS metadata, serves streaming 206 byte ranges from warm edge cache with exact bytes, ignores non-bytes ranges, and returns 416 on invalid ranges', async () => {
+    vi.stubGlobal('caches', { default: makeFakeEdgeCache(true) });
+    const mp4Bytes = makeMp4WithGps('+43.6700-079.3538/');
+    let cdnHits = 0;
+    stubAlbumFetch(
+      'https://cvws.icloud-content.com/B/clip.mp4',
+      async () => {
+        cdnHits++;
+        return new Response(mp4Bytes, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+      },
+      { isVideo: true },
+    );
+    const videoUrl = await signedUrl('VIDEO_GUID_9999', 'video');
+
+    const fullRes = await mediaGet(makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, videoUrl, {}));
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get('Content-Type')).toBe('video/mp4');
+    expect(fullRes.headers.get('Accept-Ranges')).toBe('bytes');
+    const cleanBytes = new Uint8Array(await fullRes.arrayBuffer());
+    const cleanText = new TextDecoder('latin1').decode(cleanBytes);
+    expect(cleanText).not.toContain('43.6700');
+    expect(cleanText).toContain('VIDEO_STREAM_DATA_0123456789');
+    expect(cdnHits).toBe(1);
+
+    const warmSlice = await mediaGet(
+      makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, videoUrl, { Range: 'bytes=4-19' }),
+    );
+    expect(warmSlice.status).toBe(206);
+    expect(warmSlice.headers.get('Age')).toBeNull();
+    expect(warmSlice.headers.get('Cache-Control')).toBe('private, max-age=3600');
+    expect(warmSlice.headers.get('Content-Range')).toBe(`bytes 4-19/${cleanBytes.byteLength}`);
+    expect(new Uint8Array(await warmSlice.arrayBuffer())).toEqual(cleanBytes.subarray(4, 20));
+    expect(cdnHits).toBe(1);
+
+    const unknownUnit = await mediaGet(
+      makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, videoUrl, { Range: 'items=0-1' }),
+    );
+    expect(unknownUnit.status).toBe(200);
+
+    const badRange = await mediaGet(
+      makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, videoUrl, { Range: 'bytes=9999-10000' }),
+    );
+    expect(badRange.status).toBe(416);
+
+    const unauthWarm = await mediaGet(
+      makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, 'https://shanzid.com/api/media/VIDEO_GUID_9999?kind=video', {}),
+    );
+    expect(unauthWarm.status).toBe(403);
+  });
+
+  it('refreshes stale Apple CDN URLs on 403 and returns 404 when a photo was deleted from the album', async () => {
+    vi.stubGlobal('caches', { default: makeFakeEdgeCache() });
+    const jpegBytes = makeJpegWithExif('SECRET');
+    let attempt = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/webstream')) {
+          return Response.json({
+            photos: [{ photoGuid: 'PHOTO_GUID_1234', derivatives: { '1536': { checksum: 'chk_1', width: 1536, height: 2048 } } }],
+          });
+        }
+        if (url.endsWith('/webasseturls')) {
+          attempt++;
+          return Response.json({
+            items: { chk_1: { url_location: 'cvws.icloud-content.com', url_path: attempt === 1 ? '/B/expired.jpg' : '/B/fresh.jpg' } },
+          });
+        }
+        if (url.endsWith('/B/expired.jpg')) return new Response('Expired', { status: 403 });
+        if (url.endsWith('/B/fresh.jpg')) return new Response(jpegBytes, { status: 200 });
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+
+    const retryRes = await mediaGet(
+      makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, await signedUrl('PHOTO_GUID_1234')),
+    );
+    expect(retryRes.status).toBe(200);
+    expect(attempt).toBe(2);
+
+    let wsCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/webstream')) {
+          wsCount++;
+          return Response.json({
+            photos: wsCount === 1
+              ? [{ photoGuid: 'PHOTO_DEL_9999', derivatives: { '1536': { checksum: 'chk_1', width: 1536, height: 2048 } } }]
+              : [],
+          });
+        }
+        if (url.endsWith('/webasseturls')) {
+          return Response.json({ items: { chk_1: { url_location: 'cvws.icloud-content.com', url_path: '/B/gone.jpg' } } });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
+    );
+
+    const deletedRes = await mediaGet(
+      makeContext({ id: 'PHOTO_DEL_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, await signedUrl('PHOTO_DEL_9999')),
+    );
+    expect(deletedRes.status).toBe(404);
+  });
+
+  it('rejects oversized declared Content-Length and oversized streaming bodies with 413', async () => {
+    const imgUrl = await signedUrl('PHOTO_GUID_1234');
+
+    stubAlbumFetch('https://cvws.icloud-content.com/B/huge.jpg', async () =>
+      new Response(new Uint8Array(8), { status: 200, headers: { 'Content-Length': String(16 * 1024 * 1024) } }),
+    );
+    const declaredRes = await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, imgUrl));
+    expect(declaredRes.status).toBe(413);
+
+    stubAlbumFetch('https://cvws.icloud-content.com/B/stream-huge.jpg', async () => {
+      let sent = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent++ < 16) controller.enqueue(new Uint8Array(1024 * 1024));
+          else controller.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+    const streamRes = await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, imgUrl));
+    expect(streamRes.status).toBe(413);
+  });
+
+  it('blocks SSRF redirects before contacting non-Apple hosts and rejects unsupported/mislabeled media with 415', async () => {
+    const imgUrl = await signedUrl('PHOTO_GUID_1234');
+    const ssrfSpy = stubAlbumFetch('https://cvws.icloud-content.com/B/redir.jpg', async () =>
+      new Response(null, { status: 302, headers: { Location: 'https://evil.example/steal' } }),
+    );
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, imgUrl))).status).toBe(403);
+    expect(ssrfSpy).not.toHaveBeenCalledWith('https://evil.example/steal', expect.anything());
+
+    stubAlbumFetch('https://cvws.icloud-content.com/B/xss.svg', async () =>
+      new Response('<svg onload="alert(1)"/>', { status: 200, headers: { 'Content-Type': 'image/jpeg' } }),
+    );
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, imgUrl))).status).toBe(415);
+
+    stubAlbumFetch(
+      'https://cvws.icloud-content.com/B/not-mp4.bin',
+      async () => new Response(makeJpegWithExif('X'), { status: 200, headers: { 'Content-Type': 'video/mp4' } }),
+      { isVideo: true },
+    );
+    expect(
+      (await mediaGet(makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, await signedUrl('VIDEO_GUID_9999', 'video')))).status,
+    ).toBe(415);
+  });
+
+  it('fails closed (502) on malformed JPEG, PNG, MP4, and upstream transport errors', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const imgUrl = await signedUrl('PHOTO_GUID_1234');
+    const videoUrl = await signedUrl('VIDEO_GUID_9999', 'video');
+
+    stubAlbumFetch('https://cvws.icloud-content.com/B/corrupt.jpg', async () =>
+      new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x50, 0x45, 0x78]), { status: 200 }),
+    );
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, imgUrl))).status).toBe(502);
+
+    stubAlbumFetch('https://cvws.icloud-content.com/B/corrupt.png', async () =>
+      new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 99]), { status: 200 }),
+    );
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, imgUrl))).status).toBe(502);
+
+    const brokenMp4 = new Uint8Array([...mp4Box('ftyp', ascii('mp42isom')), 0, 0, 0, 99, ...ascii('moov'), 1, 2]);
+    stubAlbumFetch('https://cvws.icloud-content.com/B/corrupt.mp4', async () => new Response(brokenMp4, { status: 200 }), {
+      isVideo: true,
+    });
+    expect((await mediaGet(makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, videoUrl))).status).toBe(502);
+
+    stubAlbumFetch('https://cvws.icloud-content.com/B/down.jpg', async () => {
+      throw new Error('ECONNRESET');
+    });
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, imgUrl))).status).toBe(502);
+  });
+});
