@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { signMediaPath } from '../_auth';
+import { parseICloudAlbumSource } from '../_icloud';
 import { onRequestGet as latelyGet } from '../lately';
 import { onRequestGet as mediaGet } from '../media/[id]';
 
@@ -536,5 +537,175 @@ describe('GET /api/media/[id]', () => {
       throw new Error('ECONNRESET');
     });
     expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, imgUrl))).status).toBe(502);
+  });
+});
+
+describe('CloudKit public shared albums (photos.icloud.com)', () => {
+  it('parses CloudKit URLs, legacy sharedalbum URLs, and raw tokens while rejecting malformed inputs', () => {
+    expect(parseICloudAlbumSource('https://photos.icloud.com/shared/album/B25C94AC35D84A929B9C5F57C')).toEqual({
+      mode: 'cloudkit',
+      token: 'B25C94AC35D84A929B9C5F57C',
+    });
+    expect(parseICloudAlbumSource('https://www.icloud.com/sharedalbum/#B0z5qAGN1ABCDEF')).toEqual({
+      mode: 'sharedstreams',
+      token: 'B0z5qAGN1ABCDEF',
+    });
+    expect(parseICloudAlbumSource('B25C94AC35D84A929B9C5F57C')).toEqual({
+      mode: 'cloudkit',
+      token: 'B25C94AC35D84A929B9C5F57C',
+    });
+    expect(parseICloudAlbumSource('B0z5qAGN1ABCDEF')).toEqual({
+      mode: 'sharedstreams',
+      token: 'B0z5qAGN1ABCDEF',
+    });
+    expect(parseICloudAlbumSource('https://evil.example/shared/album/B25C94AC35D84A929B9C5F57C')).toBeNull();
+    expect(parseICloudAlbumSource('   ')).toBeNull();
+  });
+
+  it('resolves CloudKit albums with edited asset priority, Live Photo handling, MP4 video selection, and SSRF partition validation', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const albumUrl = 'https://photos.icloud.com/shared/album/A123456789012345678901234';
+
+    const fetchSpy = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/public/records/resolve')) {
+        return Response.json({
+          results: [
+            {
+              zoneID: { zoneName: 'SharedCollection-TEST', ownerRecordName: '_owner' },
+              anonymousPublicAccess: {
+                token: 'PUBLIC_AUTH_TOK',
+                databasePartition: 'https://p164-ckdatabasews.icloud.com:443',
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('p164-ckdatabasews.icloud.com') && url.includes('/shared/records/query')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        if (body.query?.recordType === 'HyperionIndexCountLookup') {
+          return Response.json({ records: [{ fields: { itemCount: { value: 3 } } }] });
+        }
+        return Response.json({
+          records: [
+            {
+              recordName: 'MASTER_LIVE_PHOTO',
+              recordType: 'CPLMaster',
+              fields: {
+                dataClassType: { value: 1 },
+                itemType: { value: 'public.heic' },
+                resJPEGMedRes: { value: { downloadURL: 'https://cvws-h2.icloud-content.com/B/master/${f}' } },
+                resJPEGMedWidth: { value: 2048 },
+                resJPEGMedHeight: { value: 1536 },
+                resVidMedRes: { value: { downloadURL: 'https://cvws-h2.icloud-content.com/B/live/${f}', size: 900000 } },
+                resVidMedFileType: { value: 'public.mpeg-4' },
+              },
+            },
+            {
+              recordName: 'ASSET_EDITED_LIVE_1234',
+              recordType: 'CPLAsset',
+              fields: {
+                masterRef: { value: { recordName: 'MASTER_LIVE_PHOTO' } },
+                assetDate: { value: 1798405127000 },
+                duration: { value: 0 },
+                resJPEGMedRes: { value: { downloadURL: 'https://cvws-h2.icloud-content.com/B/edited/${f}' } },
+                resJPEGMedWidth: { value: 1600 },
+                resJPEGMedHeight: { value: 1200 },
+              },
+            },
+            {
+              recordName: 'MASTER_VIDEO_CLIP',
+              recordType: 'CPLMaster',
+              fields: {
+                dataClassType: { value: 2 },
+                itemType: { value: 'com.apple.quicktime-movie' },
+                resJPEGMedRes: { value: { downloadURL: 'https://cvws-h2.icloud-content.com/B/poster/${f}' } },
+                resJPEGMedWidth: { value: 1080 },
+                resJPEGMedHeight: { value: 1920 },
+                resVidLargeRes: { value: { downloadURL: 'https://cvws-h2.icloud-content.com/B/hevc/${f}', size: 1800000 } },
+                resVidLargeFileType: { value: 'com.apple.quicktime-movie' },
+                resVidMedRes: { value: { downloadURL: 'https://cvws-h2.icloud-content.com/B/clip/${f}', size: 1900000 } },
+                resVidMedFileType: { value: 'public.mpeg-4' },
+              },
+            },
+            {
+              recordName: 'ASSET_VIDEO_CLIP_5678',
+              recordType: 'CPLAsset',
+              fields: {
+                masterRef: { value: { recordName: 'MASTER_VIDEO_CLIP' } },
+                assetDate: { value: 1798505127000 },
+                duration: { value: 4582 },
+              },
+            },
+            {
+              recordName: 'ASSET_HIDDEN_ITEM_9999',
+              recordType: 'CPLAsset',
+              fields: {
+                masterRef: { value: { recordName: 'MASTER_LIVE_PHOTO' } },
+                isHidden: { value: 1 },
+                assetDate: { value: 1798605127000 },
+              },
+            },
+          ],
+        });
+      }
+      if (url === 'https://cvws-h2.icloud-content.com/B/edited/public.jpeg') {
+        return new Response(makeJpegWithExif('SECRET_GPS'), { status: 200 });
+      }
+      if (url === 'https://cvws-h2.icloud-content.com/B/clip/public.mp4') {
+        return new Response(makeMp4WithGps('+43.6532-079.3832/'), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }) as FetchMock;
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const feedRes = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: albumUrl }));
+    expect(feedRes.status).toBe(200);
+    const feed = (await feedRes.json()) as {
+      source: string;
+      items: Array<{ id: string; src: string; videoSrc?: string; w: number; h: number }>;
+    };
+    expect(feed.source).toBe('icloud');
+    expect(feed.items).toHaveLength(2);
+    expect(feed.items[0]!.id).toBe('ASSET_VIDEO_CLIP_5678');
+    expect(feed.items[0]!.videoSrc).toContain('kind=video');
+    expect(feed.items[1]!.id).toBe('ASSET_EDITED_LIVE_1234');
+    expect(feed.items[1]!.videoSrc).toBeUndefined();
+    expect(feed.items[1]!.w).toBe(1600);
+
+    const imgRes = await mediaGet(
+      makeContext({ id: 'ASSET_EDITED_LIVE_1234' }, { ICLOUD_ALBUM_TOKEN: albumUrl }, `https://shanzid.com${feed.items[1]!.src}`),
+    );
+    expect(imgRes.status).toBe(200);
+    expect(new TextDecoder().decode(await imgRes.arrayBuffer())).not.toContain('SECRET_GPS');
+
+    const vidRes = await mediaGet(
+      makeContext({ id: 'ASSET_VIDEO_CLIP_5678' }, { ICLOUD_ALBUM_TOKEN: albumUrl }, `https://shanzid.com${feed.items[0]!.videoSrc}`),
+    );
+    expect(vidRes.status).toBe(200);
+    expect(new TextDecoder().decode(await vidRes.arrayBuffer())).not.toContain('+43.6532-079.3832/');
+
+    const ssrfSpy = vi.fn(async () =>
+      Response.json({
+        results: [
+          {
+            zoneID: { zoneName: 'SharedCollection-TEST' },
+            anonymousPublicAccess: {
+              token: 'PUBLIC_AUTH_TOK',
+              databasePartition: 'https://evil.example:443',
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', ssrfSpy);
+    const ssrfFeedRes = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: albumUrl }));
+    expect(ssrfFeedRes.status).toBe(200);
+    expect(await ssrfFeedRes.json()).toEqual({ source: 'fallback', items: [] });
+    expect(ssrfSpy).toHaveBeenCalledTimes(1);
+    const ssrfMediaRes = await mediaGet(
+      makeContext({ id: 'ASSET_EDITED_LIVE_1234' }, { ICLOUD_ALBUM_TOKEN: albumUrl }, `https://shanzid.com${feed.items[1]!.src}`),
+    );
+    expect(ssrfMediaRes.status).toBe(502);
   });
 });

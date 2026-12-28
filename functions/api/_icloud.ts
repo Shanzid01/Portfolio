@@ -28,6 +28,37 @@ interface ICloudAssetUrls {
   items?: Record<string, { url_location: string; url_path: string }>;
 }
 
+interface CloudKitField<T = unknown> {
+  value?: T;
+  type?: string;
+}
+
+interface CloudKitAssetValue {
+  downloadURL?: string;
+  size?: number;
+}
+
+interface CloudKitRecord {
+  recordName: string;
+  recordType: string;
+  deleted?: boolean;
+  fields?: Record<string, CloudKitField>;
+}
+
+interface CloudKitResolveResponse {
+  results?: Array<{
+    zoneID?: Record<string, unknown>;
+    anonymousPublicAccess?: {
+      token?: string;
+      databasePartition?: string;
+    };
+  }>;
+}
+
+interface CloudKitQueryResponse {
+  records?: CloudKitRecord[];
+}
+
 export interface ResolvedAlbumPhoto {
   id: string;
   imageUrl: string;
@@ -42,11 +73,20 @@ export interface ResolvedAlbumPhoto {
 
 export type MediaKind = 'image' | 'video';
 
+interface ParsedAlbumSource {
+  mode: 'cloudkit' | 'sharedstreams';
+  token: string;
+}
+
 const ICLOUD_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.icloud\.com$/i;
+const ALBUM_TOKEN_RE = /^[A-Za-z0-9_-]{3,64}$/;
 const VIDEO_KEY_RE = /^(\d+)p$/i;
 const MAX_PARTITION_REDIRECTS = 2;
 const MAX_VIDEO_DERIVATIVE_BYTES = 20 * 1024 * 1024;
+const MAX_CLOUDKIT_ALBUM_ITEMS = 50;
 const MANIFEST_CACHE_TTL_SEC = 600;
+const CLOUDKIT_ROOT_HOST = 'ckdatabasews.icloud.com';
+const CLOUDKIT_DB_PATH = '/database/1/com.apple.photos.cloud/production';
 
 const DISPLAY_DATE_FMT = new Intl.DateTimeFormat('en-US', {
   month: 'short',
@@ -62,8 +102,241 @@ const ISO_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'America/Toronto',
 });
 
+export function parseICloudAlbumSource(raw: string): ParsedAlbumSource | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    const host = url.hostname.toLowerCase();
+    if (host === 'photos.icloud.com') {
+      const segs = url.pathname.split('/').filter(Boolean);
+      const token = segs[0] === 'shared' && segs[1] === 'album' ? (segs[2] ?? '') : '';
+      return ALBUM_TOKEN_RE.test(token) ? { mode: 'cloudkit', token } : null;
+    }
+    if (host === 'icloud.com' || host === 'www.icloud.com') {
+      const frag = url.hash.replace(/^#/, '').split(';')[0]?.trim() ?? '';
+      return ALBUM_TOKEN_RE.test(frag) ? { mode: 'sharedstreams', token: frag } : null;
+    }
+    return null;
+  }
+
+  if (!ALBUM_TOKEN_RE.test(trimmed)) return null;
+  return {
+    mode: trimmed.length >= 22 ? 'cloudkit' : 'sharedstreams',
+    token: trimmed,
+  };
+}
+
 function isVideoPhoto(photo: ICloudPhoto): boolean {
   return photo.mediaAssetType?.toLowerCase() === 'video';
+}
+
+function isVideoItemType(itemType: string | undefined): boolean {
+  if (!itemType) return false;
+  const lower = itemType.toLowerCase();
+  return lower.includes('movie') || lower.includes('video') || lower.includes('mpeg-4');
+}
+
+function fieldNumber(fields: Record<string, CloudKitField>, key: string): number {
+  const raw = fields[key]?.value;
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function fieldString(fields: Record<string, CloudKitField>, key: string): string {
+  const raw = fields[key]?.value;
+  return typeof raw === 'string' ? raw : '';
+}
+
+function pickCloudKitAsset(
+  fields: Record<string, CloudKitField>,
+  prefix: string,
+  filename: string,
+  maxBytes?: number,
+): { url: string; w: number; h: number; fileType: string; size: number } | null {
+  const asset = fields[`${prefix}Res`]?.value as CloudKitAssetValue | undefined;
+  const rawUrl = asset?.downloadURL;
+  if (typeof rawUrl !== 'string' || !rawUrl) return null;
+
+  const size = Number(asset?.size ?? fieldNumber(fields, `${prefix}FileSize`));
+  if (maxBytes !== undefined && Number.isFinite(size) && size > maxBytes) return null;
+
+  return {
+    url: rawUrl.replaceAll('${f}', filename),
+    w: fieldNumber(fields, `${prefix}Width`),
+    h: fieldNumber(fields, `${prefix}Height`),
+    fileType: fieldString(fields, `${prefix}FileType`),
+    size: Number.isFinite(size) ? size : 0,
+  };
+}
+
+function pickCloudKitImage(
+  assetFields: Record<string, CloudKitField>,
+  masterFields: Record<string, CloudKitField>,
+) {
+  for (const prefix of ['resJPEGMed', 'resJPEGFull', 'resJPEGThumb']) {
+    const candidate = pickCloudKitAsset(assetFields, prefix, 'public.jpeg');
+    if (candidate) return candidate;
+  }
+  for (const prefix of ['resJPEGMed', 'resJPEGFull', 'resJPEGThumb']) {
+    const candidate = pickCloudKitAsset(masterFields, prefix, 'public.jpeg');
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
+function pickCloudKitVideo(masterFields: Record<string, CloudKitField>) {
+  const prefixes = ['resVidMed', 'resVidLarge', 'resVidSmall'];
+  const candidates = prefixes
+    .map((prefix) => pickCloudKitAsset(masterFields, prefix, 'public.mp4', MAX_VIDEO_DERIVATIVE_BYTES))
+    .filter((c): c is NonNullable<typeof c> => c !== null);
+
+  if (!candidates.length) return null;
+  const mp4 = candidates.find((c) => c.fileType.toLowerCase() === 'public.mpeg-4');
+  return mp4 ?? candidates[0]!;
+}
+
+async function postCloudKitJson<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(`CloudKit request returned ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+function resolveCloudKitHost(rawPartition: string | undefined): string {
+  if (!rawPartition) return CLOUDKIT_ROOT_HOST;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawPartition);
+  } catch {
+    throw new Error('Invalid CloudKit partition URL');
+  }
+  if (parsed.protocol !== 'https:' || !ICLOUD_HOST_RE.test(parsed.hostname)) {
+    throw new Error('Untrusted CloudKit partition host');
+  }
+  return parsed.hostname;
+}
+
+async function fetchCloudKitAlbumPhotos(token: string): Promise<ResolvedAlbumPhoto[]> {
+  const encodedToken = encodeURIComponent(token);
+  const resolveUrl = `https://${CLOUDKIT_ROOT_HOST}${CLOUDKIT_DB_PATH}/public/records/resolve?remapEnums=true&getCurrentSyncToken=true&sharing_url_key=${encodedToken}`;
+  const resolveRes = await postCloudKitJson<CloudKitResolveResponse>(resolveUrl, {
+    shortGUIDs: [{ value: token }],
+  });
+
+  const entry = resolveRes.results?.[0];
+  const zoneID = entry?.zoneID;
+  const authToken = entry?.anonymousPublicAccess?.token?.trim();
+  if (!zoneID || !authToken) return [];
+
+  const host = resolveCloudKitHost(entry?.anonymousPublicAccess?.databasePartition);
+  const queryUrl =
+    `https://${host}${CLOUDKIT_DB_PATH}/shared/records/query?remapEnums=true&getCurrentSyncToken=true` +
+    `&sharing_url_key=${encodedToken}&publicAccessAuthToken=${encodeURIComponent(authToken)}`;
+
+  const countRes = await postCloudKitJson<CloudKitQueryResponse>(queryUrl, {
+    query: {
+      recordType: 'HyperionIndexCountLookup',
+      filterBy: [
+        {
+          fieldName: 'indexCountID',
+          comparator: 'IN',
+          fieldValue: { value: ['CPLAssetByAddedDate'], type: 'STRING_LIST' },
+        },
+      ],
+    },
+    zoneID,
+  });
+
+  const countFields = countRes.records?.[0]?.fields ?? {};
+  const itemCount = fieldNumber(countFields, 'itemCount');
+  if (itemCount <= 0) return [];
+
+  const recordsRes = await postCloudKitJson<CloudKitQueryResponse>(queryUrl, {
+    query: {
+      recordType: 'CPLAssetAndMasterByAddedDate',
+      filterBy: [
+        {
+          fieldName: 'direction',
+          comparator: 'EQUALS',
+          fieldValue: { value: 'DESCENDING', type: 'STRING' },
+        },
+        {
+          fieldName: 'startRank',
+          comparator: 'EQUALS',
+          fieldValue: { value: Math.max(0, itemCount - 1), type: 'INT64' },
+        },
+      ],
+    },
+    resultsLimit: MAX_CLOUDKIT_ALBUM_ITEMS * 2,
+    zoneID,
+  });
+
+  const records = recordsRes.records ?? [];
+  const masters = new Map<string, Record<string, CloudKitField>>();
+  for (const rec of records) {
+    if (rec.recordType === 'CPLMaster' && !rec.deleted && rec.fields) {
+      masters.set(rec.recordName, rec.fields);
+    }
+  }
+
+  const resolved: ResolvedAlbumPhoto[] = [];
+  for (const rec of records) {
+    if (rec.recordType !== 'CPLAsset' || rec.deleted || !rec.fields) continue;
+    const af = rec.fields;
+    if (fieldNumber(af, 'isHidden') === 1 || fieldNumber(af, 'trashReason') > 0) continue;
+
+    const masterRef = (af.masterRef?.value as { recordName?: string } | undefined)?.recordName;
+    const mf = masterRef ? (masters.get(masterRef) ?? {}) : {};
+
+    const image = pickCloudKitImage(af, mf);
+    if (!image) continue;
+
+    const isVideo =
+      fieldNumber(mf, 'dataClassType') === 2 ||
+      isVideoItemType(fieldString(mf, 'itemType')) ||
+      fieldNumber(af, 'duration') > 0;
+    const video = isVideo ? pickCloudKitVideo(mf) : null;
+
+    const rawTs =
+      fieldNumber(af, 'assetDate') ||
+      fieldNumber(mf, 'originalCreationDate') ||
+      fieldNumber(af, 'addedDate');
+    const ts = rawTs > 0 ? rawTs : Date.now();
+    const dt = new Date(ts);
+    const date = DISPLAY_DATE_FMT.format(dt);
+    const isoDate = ISO_DATE_FMT.format(dt);
+
+    const w = image.w || fieldNumber(mf, 'resOriginalWidth') || 1200;
+    const h = image.h || fieldNumber(mf, 'resOriginalHeight') || 1600;
+
+    resolved.push({
+      id: rec.recordName,
+      imageUrl: image.url,
+      ...(video ? { videoUrl: video.url } : {}),
+      w,
+      h,
+      isoDate,
+      date,
+      ts,
+      alt: video ? `Clip from ${date}` : `Personal photo from ${date}`,
+    });
+  }
+
+  resolved.sort((a, b) => b.ts - a.ts);
+  return resolved;
 }
 
 async function postAppleJson<T>(
@@ -165,43 +438,7 @@ function pickBestVideoDerivative(
   return sized.length ? sized[0]!.d : candidates[0]!.d;
 }
 
-export function getEdgeCache(): Cache | null {
-  if (typeof caches === 'undefined') return null;
-  const cfCaches = caches as CacheStorage & { default?: Cache };
-  return cfCaches.default ?? null;
-}
-
-export async function tokenTag(token: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
-  return Array.from(new Uint8Array(digest).subarray(0, 8), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-export function buildClientHeaders(source: Headers, cacheControl: string): Headers {
-  const headers = new Headers(source);
-  headers.set('Cache-Control', cacheControl);
-  headers.delete('Age');
-  headers.delete('CF-Cache-Status');
-  return headers;
-}
-
-export async function putEdgeCache(
-  cache: Cache | null,
-  key: Request,
-  response: Response,
-  maxAgeSec: number,
-  waitUntil?: (promise: Promise<unknown>) => void,
-): Promise<void> {
-  if (!cache) return;
-  const headers = new Headers(response.headers);
-  headers.set('Cache-Control', `public, max-age=${maxAgeSec}`);
-  const putTask = cache
-    .put(key, new Response(response.body, { status: response.status, headers }))
-    .catch((err) => console.error('[edge-cache] put failed:', err));
-  if (typeof waitUntil === 'function') waitUntil(putTask);
-  else await putTask;
-}
-
-export async function fetchICloudAlbumPhotos(token: string): Promise<ResolvedAlbumPhoto[]> {
+async function fetchSharedStreamsAlbumPhotos(token: string): Promise<ResolvedAlbumPhoto[]> {
   const { data: stream, host } = await postAppleJson<ICloudWebstream>(
     'p01-sharedstreams.icloud.com',
     token,
@@ -264,6 +501,50 @@ export async function fetchICloudAlbumPhotos(token: string): Promise<ResolvedAlb
 
   resolved.sort((a, b) => b.ts - a.ts);
   return resolved;
+}
+
+export function getEdgeCache(): Cache | null {
+  if (typeof caches === 'undefined') return null;
+  const cfCaches = caches as CacheStorage & { default?: Cache };
+  return cfCaches.default ?? null;
+}
+
+export async function tokenTag(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return Array.from(new Uint8Array(digest).subarray(0, 8), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function buildClientHeaders(source: Headers, cacheControl: string): Headers {
+  const headers = new Headers(source);
+  headers.set('Cache-Control', cacheControl);
+  headers.delete('Age');
+  headers.delete('CF-Cache-Status');
+  return headers;
+}
+
+export async function putEdgeCache(
+  cache: Cache | null,
+  key: Request,
+  response: Response,
+  maxAgeSec: number,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<void> {
+  if (!cache) return;
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', `public, max-age=${maxAgeSec}`);
+  const putTask = cache
+    .put(key, new Response(response.body, { status: response.status, headers }))
+    .catch((err) => console.error('[edge-cache] put failed:', err));
+  if (typeof waitUntil === 'function') waitUntil(putTask);
+  else await putTask;
+}
+
+export async function fetchICloudAlbumPhotos(rawToken: string): Promise<ResolvedAlbumPhoto[]> {
+  const source = parseICloudAlbumSource(rawToken);
+  if (!source) throw new Error('Invalid iCloud album token or URL');
+  return source.mode === 'cloudkit'
+    ? fetchCloudKitAlbumPhotos(source.token)
+    : fetchSharedStreamsAlbumPhotos(source.token);
 }
 
 export async function getAlbumManifest(
