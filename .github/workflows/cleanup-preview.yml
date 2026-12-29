@@ -12,7 +12,11 @@ permissions: {}
 jobs:
   cleanup-preview:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'dependabot/') && !startsWith(github.head_ref, 'renovate/')
+    concurrency:
+      group: cleanup-preview-${{ github.head_ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Delete Cloudflare Pages preview deployments for branch
         env:
@@ -36,18 +40,37 @@ jobs:
             process.exit(0);
           }
 
-          const base = `https://api.cloudflare.com/client/v4/accounts/${accountId}/pages/projects/${project}/deployments`;
+          const base = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/pages/projects/${encodeURIComponent(project)}/deployments`;
           const headers = { Authorization: `Bearer ${token}` };
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          async function cfFetch(url, init = {}) {
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const res = await fetch(url, { ...init, headers, signal: AbortSignal.timeout(15_000) });
+              if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+                const retryAfter = Number(res.headers.get('Retry-After') || 0);
+                await res.body?.cancel();
+                await sleep(retryAfter > 0 ? Math.min(retryAfter * 1000, 10_000) : 1500 * (attempt + 1));
+                continue;
+              }
+              return res;
+            }
+            throw new Error('Retry loop exhausted');
+          }
 
           async function run() {
             const toDelete = [];
-            for (let page = 1; page <= 10; page++) {
-              const res = await fetch(`${base}?env=preview&per_page=25&page=${page}`, { headers });
+            let totalPages = 1;
+            for (let page = 1; page <= Math.min(totalPages, 50); page++) {
+              const res = await cfFetch(`${base}?env=preview&per_page=25&page=${page}`);
               if (!res.ok) throw new Error(`Failed to list deployments: HTTP ${res.status}`);
               const data = await res.json();
               if (!data.success) throw new Error(`Cloudflare API error: ${JSON.stringify(data.errors)}`);
+              totalPages = Math.max(totalPages, Number(data.result_info?.total_pages || 1));
               const list = Array.isArray(data.result) ? data.result : [];
               for (const dep of list) {
+                const status = dep.latest_stage?.status;
+                if (status === 'active' || status === 'idle' || status === 'queued') continue;
                 if (dep.environment === 'preview' && dep.deployment_trigger?.metadata?.branch === branch) {
                   toDelete.push(dep.id);
                 }
@@ -61,7 +84,7 @@ jobs:
             }
 
             for (const id of toDelete) {
-              const del = await fetch(`${base}/${id}?force=true`, { method: 'DELETE', headers });
+              const del = await cfFetch(`${base}/${encodeURIComponent(id)}?force=true`, { method: 'DELETE' });
               if (del.status === 404) continue;
               if (!del.ok) throw new Error(`Failed to delete deployment ${id}: HTTP ${del.status}`);
               const body = await del.json();
@@ -82,6 +105,7 @@ jobs:
       group: prune-production
       cancel-in-progress: true
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Delete superseded Cloudflare Pages production deployments
         env:
@@ -101,49 +125,89 @@ jobs:
             process.exit(1);
           }
 
-          const projectUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/pages/projects/${project}`;
+          const projectUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/pages/projects/${encodeURIComponent(project)}`;
           const base = `${projectUrl}/deployments`;
           const headers = { Authorization: `Bearer ${token}` };
-
           const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+          async function cfFetch(url, init = {}) {
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const res = await fetch(url, { ...init, headers, signal: AbortSignal.timeout(15_000) });
+              if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+                const retryAfter = Number(res.headers.get('Retry-After') || 0);
+                await res.body?.cancel();
+                await sleep(retryAfter > 0 ? Math.min(retryAfter * 1000, 10_000) : 1500 * (attempt + 1));
+                continue;
+              }
+              return res;
+            }
+            throw new Error('Retry loop exhausted');
+          }
+
           async function fetchCanonical() {
-            const res = await fetch(projectUrl, { headers });
+            const res = await cfFetch(projectUrl);
             if (!res.ok) throw new Error(`Failed to fetch project: HTTP ${res.status}`);
             const data = await res.json();
             if (!data.success) throw new Error(`Cloudflare API error: ${JSON.stringify(data.errors)}`);
             return data.result?.canonical_deployment ?? null;
           }
 
+          async function findExpectedShaStatus(sha) {
+            const res = await cfFetch(`${base}?env=production&per_page=10&page=1`);
+            if (!res.ok) return null;
+            const data = await res.json();
+            const list = Array.isArray(data.result) ? data.result : [];
+            const match = list.find((d) => d.deployment_trigger?.metadata?.commit_hash === sha);
+            return match?.latest_stage?.status ?? null;
+          }
+
           async function run() {
             let canonical = await fetchCanonical();
             if (expectedSha) {
+              let matched = false;
               for (let attempt = 0; attempt < 24; attempt++) {
                 const liveSha = canonical?.deployment_trigger?.metadata?.commit_hash || '';
-                if (liveSha === expectedSha) break;
-                await sleep(10_000);
-                canonical = await fetchCanonical();
+                if (liveSha === expectedSha) {
+                  matched = true;
+                  break;
+                }
+                const shaStatus = await findExpectedShaStatus(expectedSha);
+                if (shaStatus === 'failure' || shaStatus === 'canceled') {
+                  console.log(`Deployment for ${expectedSha} ended with "${shaStatus}"; preserving logs and skipping prune.`);
+                  return;
+                }
+                if (attempt < 23) {
+                  await sleep(10_000);
+                  canonical = await fetchCanonical();
+                }
+              }
+              if (!matched) {
+                console.log(`Timed out waiting for ${expectedSha} to become canonical; skipping prune.`);
+                return;
               }
             }
 
             const canonicalId = canonical?.id;
-            if (!canonicalId) {
-              console.log('No canonical production deployment found; skipping prune.');
+            const canonicalCreatedAt = Date.parse(canonical?.created_on || '');
+            if (!canonicalId || Number.isNaN(canonicalCreatedAt)) {
+              console.log('No valid canonical production deployment found; skipping prune.');
               return;
             }
 
             const toDelete = [];
-            for (let page = 1; page <= 10; page++) {
-              const res = await fetch(`${base}?env=production&per_page=25&page=${page}`, { headers });
+            let totalPages = 1;
+            for (let page = 1; page <= Math.min(totalPages, 50); page++) {
+              const res = await cfFetch(`${base}?env=production&per_page=25&page=${page}`);
               if (!res.ok) throw new Error(`Failed to list deployments: HTTP ${res.status}`);
               const data = await res.json();
               if (!data.success) throw new Error(`Cloudflare API error: ${JSON.stringify(data.errors)}`);
+              totalPages = Math.max(totalPages, Number(data.result_info?.total_pages || 1));
               const list = Array.isArray(data.result) ? data.result : [];
               for (const dep of list) {
-                if (dep.environment !== 'production') continue;
-                if (dep.id === canonicalId) continue;
-                const status = dep.latest_stage?.status;
-                if (status === 'active' || status === 'idle') continue;
+                if (dep.environment !== 'production' || dep.id === canonicalId) continue;
+                if (dep.latest_stage?.status !== 'success') continue;
+                const depCreatedAt = Date.parse(dep.created_on || '');
+                if (Number.isNaN(depCreatedAt) || depCreatedAt >= canonicalCreatedAt) continue;
                 toDelete.push(dep.id);
               }
               if (list.length < 25) break;
@@ -154,8 +218,14 @@ jobs:
               return;
             }
 
+            const freshCanonical = await fetchCanonical();
+            if (freshCanonical?.id !== canonicalId) {
+              console.log('Canonical deployment changed during prune; aborting cleanly.');
+              return;
+            }
+
             for (const id of toDelete) {
-              const del = await fetch(`${base}/${id}?force=true`, { method: 'DELETE', headers });
+              const del = await cfFetch(`${base}/${encodeURIComponent(id)}?force=true`, { method: 'DELETE' });
               if (del.status === 404) continue;
               if (!del.ok) throw new Error(`Failed to delete deployment ${id}: HTTP ${del.status}`);
               const body = await del.json();

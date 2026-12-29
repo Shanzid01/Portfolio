@@ -10,9 +10,12 @@
 https://portfolio-d11.pages.dev/*
   X-Robots-Tag: noindex
 
+https://:subdomain.portfolio-d11.pages.dev/*
+  X-Robots-Tag: noindex
+
 /*
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-tLXev2yd9vVkMlgx5sTaeZDuN8CVGuB0BTICQFI2KSc=' https://www.clarity.ms https://scripts.clarity.ms https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.clarity.ms https://c.bing.com; media-src 'self'; font-src 'self'; connect-src 'self' https://*.clarity.ms https://c.bing.com https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-tLXev2yd9vVkMlgx5sTaeZDuN8CVGuB0BTICQFI2KSc=' https://www.clarity.ms https://scripts.clarity.ms https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.clarity.ms https://c.bing.com; media-src 'self'; font-src 'self'; connect-src 'self' https://*.clarity.ms https://c.bing.com https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests
