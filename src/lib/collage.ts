@@ -16,7 +16,9 @@ export type CollageColumnKind =
   | 'col-pair-a'
   | 'col-pair-b'
   | 'col-land-top'
-  | 'col-land-bot';
+  | 'col-land-bot'
+  | 'col-land-stack'
+  | 'col-land-solo';
 
 export interface CollageColumn {
   kind: CollageColumnKind;
@@ -24,53 +26,106 @@ export interface CollageColumn {
   items: LatelyItem[];
 }
 
-const PATTERN = ['tall', 'land', 'hero', 'pair', 'tall', 'land', 'hero', 'tall', 'pair', 'land', 'tall', 'hero'] as const;
+type Orientation = 'land' | 'tall' | 'port';
+
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-\d{2}$/;
 
-export function packCollageColumns(items: readonly LatelyItem[]): CollageColumn[] {
-  const landscapes: LatelyItem[] = [];
-  const talls: LatelyItem[] = [];
-  const portraits: LatelyItem[] = [];
+function classifyItem(item: LatelyItem): Orientation {
+  const hasDims = Number.isFinite(item.w) && item.w > 0 && Number.isFinite(item.h) && item.h > 0;
+  const ratio = hasDims ? item.w / item.h : 0.75;
+  if (ratio >= 1.1) return 'land';
+  if (ratio < 0.65 && hasDims && item.w >= 600) return 'tall';
+  return 'port';
+}
 
-  for (const item of items) {
-    const ratio = (item.w || 3) / (item.h || 4);
-    if (ratio >= 1.1) landscapes.push(item);
-    else if (ratio < 0.65 && (item.w || 0) >= 600) talls.push(item);
-    else portraits.push(item);
-  }
+export function packCollageColumns(items: readonly LatelyItem[]): CollageColumn[] {
+  if (!items.length) return [];
+  const ordered = [...items].sort((a, b) => {
+    const ta = Number.isFinite(a.ts) ? a.ts : 0;
+    const tb = Number.isFinite(b.ts) ? b.ts : 0;
+    return tb - ta;
+  });
+  const kinds = ordered.map(classifyItem);
 
   const cols: CollageColumn[] = [];
   let flipLand = false;
   let flipPair = false;
-  const takeHeroPortrait = () => {
-    const idx = portraits.findIndex((p) => (p.w || 0) >= 1000);
-    return (idx >= 0 ? portraits.splice(idx, 1)[0] : portraits.shift())!;
-  };
-  const pushLand = () => {
+  let lastKind: CollageColumnKind | null = null;
+  let i = 0;
+
+  const pushLandMosaic = (wide: LatelyItem, p1: LatelyItem, p2: LatelyItem) => {
     const kind: CollageColumnKind = flipLand ? 'col-land-bot' : 'col-land-top';
     flipLand = !flipLand;
-    cols.push({ kind, wide: landscapes.shift()!, items: [portraits.shift()!, portraits.shift()!] });
+    cols.push({ kind, wide, items: [p1, p2] });
+    lastKind = kind;
   };
-  const pushPair = () => {
+  const pushPair = (p1: LatelyItem, p2: LatelyItem) => {
     const kind: CollageColumnKind = flipPair ? 'col-pair-b' : 'col-pair-a';
     flipPair = !flipPair;
-    cols.push({ kind, items: [portraits.shift()!, portraits.shift()!] });
+    cols.push({ kind, items: [p1, p2] });
+    lastKind = kind;
   };
 
-  let step = 0;
-  while (landscapes.length || talls.length || portraits.length) {
-    const want = PATTERN[step++ % PATTERN.length];
-    if (want === 'tall' && talls.length) cols.push({ kind: 'col-tall', items: [talls.shift()!] });
-    else if (want === 'land' && landscapes.length && portraits.length >= 2) pushLand();
-    else if (want === 'hero' && portraits.length) cols.push({ kind: 'col-hero', items: [takeHeroPortrait()] });
-    else if (want === 'pair' && portraits.length >= 2) pushPair();
-    else if (landscapes.length && portraits.length >= 2) pushLand();
-    else if (talls.length) cols.push({ kind: 'col-tall', items: [talls.shift()!] });
-    else if (portraits.length >= 2) pushPair();
-    else if (portraits.length === 1) cols.push({ kind: 'col-hero', items: [portraits.shift()!] });
-    else if (landscapes.length) cols.push({ kind: 'col-hero', items: [landscapes.shift()!] });
+  while (i < ordered.length) {
+    const k0 = kinds[i]!;
+    const k1 = kinds[i + 1];
+    const k2 = kinds[i + 2];
+
+    if (k0 === 'tall') {
+      cols.push({ kind: 'col-tall', items: [ordered[i]!] });
+      lastKind = 'col-tall';
+      i += 1;
+      continue;
+    }
+
+    if (k0 === 'land' && k1 === 'port' && k2 === 'port') {
+      pushLandMosaic(ordered[i]!, ordered[i + 1]!, ordered[i + 2]!);
+      i += 3;
+      continue;
+    }
+    if (k0 === 'port' && k1 === 'land' && k2 === 'port') {
+      pushLandMosaic(ordered[i + 1]!, ordered[i]!, ordered[i + 2]!);
+      i += 3;
+      continue;
+    }
+    if (k0 === 'port' && k1 === 'port' && k2 === 'land') {
+      pushLandMosaic(ordered[i + 2]!, ordered[i]!, ordered[i + 1]!);
+      i += 3;
+      continue;
+    }
+
+    if (k0 === 'land') {
+      if (k1 === 'land') {
+        cols.push({ kind: 'col-land-stack', items: [ordered[i]!, ordered[i + 1]!] });
+        lastKind = 'col-land-stack';
+        i += 2;
+      } else {
+        cols.push({ kind: 'col-land-solo', items: [ordered[i]!] });
+        lastKind = 'col-land-solo';
+        i += 1;
+      }
+      continue;
+    }
+
+    const canSoloHero = (ordered[i]!.w || 0) >= 1000 && lastKind !== 'col-hero';
+    if (k1 === 'port') {
+      if (canSoloHero && k2 === 'port') {
+        cols.push({ kind: 'col-hero', items: [ordered[i]!] });
+        lastKind = 'col-hero';
+        i += 1;
+      } else {
+        pushPair(ordered[i]!, ordered[i + 1]!);
+        i += 2;
+      }
+      continue;
+    }
+
+    cols.push({ kind: 'col-hero', items: [ordered[i]!] });
+    lastKind = 'col-hero';
+    i += 1;
   }
+
   return cols;
 }
 

@@ -117,22 +117,21 @@ export function mountLatelyCollage(motion: MotionController): void {
   const section = document.getElementById('latelySection');
   const scroller = document.getElementById('collageScroller');
   const track = document.getElementById('collageTrack');
-  const footer = document.getElementById('collageFooter');
   const colophon = document.getElementById('collageColophon');
-  const prevBtn = document.getElementById('collagePrev') as HTMLButtonElement | null;
-  const nextBtn = document.getElementById('collageNext') as HTMLButtonElement | null;
   if (!section || !scroller || !track) return;
 
   const hideScroller = () => {
     scroller.hidden = true;
-    if (footer) footer.hidden = true;
+    if (colophon) colophon.hidden = true;
     section.classList.add('is-empty');
   };
 
   function setupCollage(items: readonly LatelyItem[], columns: readonly CollageColumn[]): void {
     scroller!.hidden = false;
-    if (footer) footer.hidden = false;
-    if (colophon) colophon.textContent = formatLatelyColophon(items);
+    if (colophon) {
+      colophon.textContent = formatLatelyColophon(items);
+      colophon.hidden = !colophon.textContent;
+    }
     section!.classList.remove('is-empty');
 
     let isVisible = false;
@@ -152,7 +151,6 @@ export function mountLatelyCollage(motion: MotionController): void {
     let springVel = 0;
     let springLastNow = 0;
     let springRaf = 0;
-    let arrowRaf = 0;
 
     const frag = document.createDocumentFragment();
     const counter = { value: 0 };
@@ -241,21 +239,6 @@ export function mountLatelyCollage(motion: MotionController): void {
       }
     };
 
-    const isArrowDisabled = (btn: HTMLButtonElement | null) => !btn || btn.getAttribute('aria-disabled') === 'true';
-
-    const syncArrows = () => {
-      arrowRaf = 0;
-      const maxScroll = Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
-      const prevDisabled = scroller!.scrollLeft <= 2;
-      const nextDisabled = maxScroll <= 2 || scroller!.scrollLeft >= maxScroll - 2;
-      if (prevBtn) prevBtn.setAttribute('aria-disabled', String(prevDisabled));
-      if (nextBtn) nextBtn.setAttribute('aria-disabled', String(nextDisabled));
-    };
-
-    const scheduleArrowSync = () => {
-      if (!arrowRaf) arrowRaf = requestAnimationFrame(syncArrows);
-    };
-
     const springFrame = (now: number) => {
       springRaf = 0;
       if (springTarget === null || mouseDrag || document.hidden) {
@@ -273,7 +256,6 @@ export function mountLatelyCollage(motion: MotionController): void {
       scroller!.scrollLeft = springPos;
       if (next.settled) {
         stopSpring();
-        scheduleArrowSync();
         return;
       }
       springRaf = requestAnimationFrame(springFrame);
@@ -291,7 +273,6 @@ export function mountLatelyCollage(motion: MotionController): void {
       if (motion.isReduced()) {
         stopSpring();
         scroller!.scrollLeft = target;
-        scheduleArrowSync();
         return;
       }
       if (springTarget === null) {
@@ -301,17 +282,6 @@ export function mountLatelyCollage(motion: MotionController): void {
       }
       springTarget = target;
       if (!springRaf) springRaf = requestAnimationFrame(springFrame);
-    };
-
-    const arrowPulseTimers = new WeakMap<HTMLButtonElement, number>();
-    const pulseArrow = (btn: HTMLButtonElement | null) => {
-      if (!btn || isArrowDisabled(btn)) return;
-      window.clearTimeout(arrowPulseTimers.get(btn));
-      btn.classList.add('is-pressed');
-      arrowPulseTimers.set(btn, window.setTimeout(() => {
-        btn.classList.remove('is-pressed');
-        arrowPulseTimers.delete(btn);
-      }, 180));
     };
 
     const coastFrame = (now: number) => {
@@ -374,7 +344,6 @@ export function mountLatelyCollage(motion: MotionController): void {
       'scroll',
       () => {
         if (activeDateTile && Math.abs(scroller!.scrollLeft - activeDateScrollLeft) > 8) setActiveDateTile(null);
-        scheduleArrowSync();
       },
       { passive: true },
     );
@@ -453,29 +422,12 @@ export function mountLatelyCollage(motion: MotionController): void {
       { passive: false },
     );
 
-    prevBtn?.addEventListener('pointerdown', () => pulseArrow(prevBtn));
-    nextBtn?.addEventListener('pointerdown', () => pulseArrow(nextBtn));
-    prevBtn?.addEventListener('click', (e) => {
-      if (isArrowDisabled(prevBtn)) return;
-      if (e.detail === 0) pulseArrow(prevBtn);
-      stepBy(-1);
-    });
-    nextBtn?.addEventListener('click', (e) => {
-      if (isArrowDisabled(nextBtn)) return;
-      if (e.detail === 0) pulseArrow(nextBtn);
-      stepBy(1);
-    });
-
     document.addEventListener('keydown', (e) => {
       if ((!isKeyboardInView && document.activeElement !== scroller) || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if ((e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') || isArrowControlFocused()) return;
       e.preventDefault();
       stepBy(e.key === 'ArrowRight' ? 1 : -1);
     });
-
-    const ro = new ResizeObserver(scheduleArrowSync);
-    ro.observe(scroller!);
-    ro.observe(track!);
 
     new IntersectionObserver(
       (entries) => {
@@ -499,7 +451,6 @@ export function mountLatelyCollage(motion: MotionController): void {
     });
 
     requestAnimationFrame(() => {
-      syncArrows();
       if (motion.isReduced()) section!.classList.add('collage-ready');
       else requestAnimationFrame(() => section!.classList.add('collage-ready'));
     });
