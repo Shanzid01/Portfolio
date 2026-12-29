@@ -1,4 +1,4 @@
-import { clamp } from '../lib/carousel';
+import { clamp, stepCarouselSpring } from '../lib/carousel';
 import {
   formatLatelyColophon,
   packCollageColumns,
@@ -143,9 +143,15 @@ export function mountLatelyCollage(motion: MotionController): void {
     let activeDateTimer = 0;
     let lastTilePointerType = 'mouse';
     let mouseDrag: MouseDrag | null = null;
+    let coastPos = 0;
     let coastVel = 0;
     let coastLastNow = 0;
     let coastRaf = 0;
+    let springTarget: number | null = null;
+    let springPos = 0;
+    let springVel = 0;
+    let springLastNow = 0;
+    let springRaf = 0;
     let arrowRaf = 0;
 
     const frag = document.createDocumentFragment();
@@ -225,23 +231,92 @@ export function mountLatelyCollage(motion: MotionController): void {
       }
     };
 
+    const stopSpring = () => {
+      springTarget = null;
+      springVel = 0;
+      springLastNow = 0;
+      if (springRaf) {
+        cancelAnimationFrame(springRaf);
+        springRaf = 0;
+      }
+    };
+
     const syncArrows = () => {
       arrowRaf = 0;
       const maxScroll = Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
-      if (prevBtn) prevBtn.disabled = scroller!.scrollLeft <= 2;
-      if (nextBtn) nextBtn.disabled = maxScroll <= 2 || scroller!.scrollLeft >= maxScroll - 2;
+      const prevDisabled = scroller!.scrollLeft <= 2;
+      const nextDisabled = maxScroll <= 2 || scroller!.scrollLeft >= maxScroll - 2;
+      if (prevBtn && !prevDisabled) prevBtn.disabled = false;
+      if (nextBtn && !nextDisabled) nextBtn.disabled = false;
+      if (prevBtn && prevDisabled && document.activeElement === prevBtn && nextBtn && !nextDisabled) {
+        nextBtn.focus({ preventScroll: true });
+      } else if (nextBtn && nextDisabled && document.activeElement === nextBtn && prevBtn && !prevDisabled) {
+        prevBtn.focus({ preventScroll: true });
+      }
+      if (prevBtn) prevBtn.disabled = prevDisabled;
+      if (nextBtn) nextBtn.disabled = nextDisabled;
     };
 
     const scheduleArrowSync = () => {
       if (!arrowRaf) arrowRaf = requestAnimationFrame(syncArrows);
     };
 
+    const springFrame = (now: number) => {
+      springRaf = 0;
+      if (springTarget === null || mouseDrag || document.hidden) {
+        stopSpring();
+        return;
+      }
+      if (!springLastNow) springLastNow = now;
+      const dt = Math.min((now - springLastNow) / 1000, 0.05);
+      springLastNow = now;
+      const maxScroll = Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
+      const dest = clamp(springTarget, 0, maxScroll);
+      const next = stepCarouselSpring(springPos, springVel, dest, dt);
+      springPos = clamp(next.pos, 0, maxScroll);
+      springVel = next.vel;
+      scroller!.scrollLeft = springPos;
+      if (next.settled) {
+        stopSpring();
+        scheduleArrowSync();
+        return;
+      }
+      springRaf = requestAnimationFrame(springFrame);
+    };
+
     const stepBy = (dir: -1 | 1) => {
       stopCoast();
       clearHover();
       setActiveDateTile(null);
+      const maxScroll = Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
+      if (maxScroll <= 2) return;
       const dist = Math.max(220, Math.round(scroller!.clientWidth * 0.72));
-      scroller!.scrollBy({ left: dir * dist, behavior: motion.isReduced() ? 'auto' : 'smooth' });
+      const base = springTarget ?? scroller!.scrollLeft;
+      const target = clamp(base + dir * dist, 0, maxScroll);
+      if (motion.isReduced()) {
+        stopSpring();
+        scroller!.scrollLeft = target;
+        scheduleArrowSync();
+        return;
+      }
+      if (springTarget === null) {
+        springPos = scroller!.scrollLeft;
+        springVel = 0;
+        springLastNow = 0;
+      }
+      springTarget = target;
+      if (!springRaf) springRaf = requestAnimationFrame(springFrame);
+    };
+
+    const arrowPulseTimers = new WeakMap<HTMLButtonElement, number>();
+    const pulseArrow = (btn: HTMLButtonElement | null) => {
+      if (!btn || btn.disabled) return;
+      window.clearTimeout(arrowPulseTimers.get(btn));
+      btn.classList.add('is-pressed');
+      arrowPulseTimers.set(btn, window.setTimeout(() => {
+        btn.classList.remove('is-pressed');
+        arrowPulseTimers.delete(btn);
+      }, 180));
     };
 
     const coastFrame = (now: number) => {
@@ -253,9 +328,10 @@ export function mountLatelyCollage(motion: MotionController): void {
       if (!coastLastNow) coastLastNow = now;
       const dt = Math.min((now - coastLastNow) / 1000, 0.05);
       coastLastNow = now;
-      const before = scroller!.scrollLeft;
-      scroller!.scrollLeft = before + coastVel * dt;
-      if (Math.abs(scroller!.scrollLeft - before) < 0.1) {
+      const maxScroll = Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
+      coastPos = clamp(coastPos + coastVel * dt, 0, maxScroll);
+      scroller!.scrollLeft = coastPos;
+      if (coastPos <= 0 || coastPos >= maxScroll) {
         stopCoast();
         return;
       }
@@ -267,7 +343,7 @@ export function mountLatelyCollage(motion: MotionController): void {
       target instanceof Element ? target.closest<HTMLElement>('.photo-tile') : null;
 
     track!.addEventListener('pointerover', (e) => {
-      if (e.pointerType !== 'mouse' || mouseDrag || Math.abs(coastVel) > 40) return;
+      if (e.pointerType !== 'mouse' || mouseDrag || Math.abs(coastVel) > 40 || Math.abs(springVel) > 40) return;
       const tile = tileAt(e.target);
       if (!tile || tile === hoveredTile) return;
       clearHover();
@@ -315,15 +391,19 @@ export function mountLatelyCollage(motion: MotionController): void {
       }
       const stale = performance.now() - drag.lastT > 90;
       if (drag.moved && !stale && !motion.isReduced() && Math.abs(drag.vel) > 60) {
+        coastPos = scroller!.scrollLeft;
         coastVel = drag.vel;
         coastLastNow = 0;
         coastRaf = requestAnimationFrame(coastFrame);
       }
     }
 
+    scroller!.addEventListener('touchstart', () => { stopCoast(); stopSpring(); }, { passive: true });
+
     scroller!.addEventListener('pointerdown', (e) => {
       if (e.pointerType !== 'mouse' || e.button !== 0) return;
       stopCoast();
+      stopSpring();
       clearHover();
       setActiveDateTile(null);
       mouseDrag = {
@@ -360,12 +440,13 @@ export function mountLatelyCollage(motion: MotionController): void {
     scroller!.addEventListener(
       'wheel',
       (e) => {
-        if (Math.abs(e.deltaX) > 0) stopCoast();
+        if (Math.abs(e.deltaX) > 0) { stopCoast(); stopSpring(); }
         if (!e.shiftKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
         const dy = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
         if (!dy) return;
         e.preventDefault();
         stopCoast();
+        stopSpring();
         clearHover();
         setActiveDateTile(null);
         scroller!.scrollLeft += dy;
@@ -373,8 +454,10 @@ export function mountLatelyCollage(motion: MotionController): void {
       { passive: false },
     );
 
-    prevBtn?.addEventListener('click', () => stepBy(-1));
-    nextBtn?.addEventListener('click', () => stepBy(1));
+    prevBtn?.addEventListener('pointerdown', () => pulseArrow(prevBtn));
+    nextBtn?.addEventListener('pointerdown', () => pulseArrow(nextBtn));
+    prevBtn?.addEventListener('click', (e) => { if (e.detail === 0) pulseArrow(prevBtn); stepBy(-1); });
+    nextBtn?.addEventListener('click', (e) => { if (e.detail === 0) pulseArrow(nextBtn); stepBy(1); });
 
     document.addEventListener('keydown', (e) => {
       if (!isKeyboardInView || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
@@ -386,6 +469,9 @@ export function mountLatelyCollage(motion: MotionController): void {
     const ro = new ResizeObserver(scheduleArrowSync);
     ro.observe(scroller!);
     ro.observe(track!);
+    track!.addEventListener('transitionend', (e) => {
+      if (e.target === track && e.propertyName === 'transform') scheduleArrowSync();
+    });
 
     new IntersectionObserver(
       (entries) => {
@@ -400,11 +486,11 @@ export function mountLatelyCollage(motion: MotionController): void {
     ).observe(scroller!);
 
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) stopCoast();
+      if (document.hidden) { stopCoast(); stopSpring(); }
       syncVideos();
     });
     motion.subscribe(() => {
-      if (motion.isReduced()) stopCoast();
+      if (motion.isReduced()) { stopCoast(); stopSpring(); }
       syncVideos();
     });
 

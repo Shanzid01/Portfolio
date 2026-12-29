@@ -11,6 +11,7 @@ html {
 body { font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif; background: var(--paper); color: var(--ink); }
 ::selection { background: rgba(17, 17, 17, 0.11); }
 a[href], button:not(:disabled), [role='tab'] { cursor: pointer; }
+button { touch-action: manipulation; }
 
 .sr-only {
   position: absolute;
@@ -704,15 +705,17 @@ html.fonts-ready .h-word { animation: wordSettle 0.72s var(--ease-out-expo) var(
 .collage-arrows {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   margin-right: -10px;
   flex-shrink: 0;
+  touch-action: manipulation;
 }
 
 .collage-arrow {
   width: 36px;
   height: 36px;
   border: 0;
+  border-radius: 999px;
   padding: 0;
   background: transparent;
   color: var(--ink);
@@ -721,17 +724,31 @@ html.fonts-ready .h-word { animation: wordSettle 0.72s var(--ease-out-expo) var(
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: opacity 180ms ease, transform 180ms var(--ease-out-expo);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: opacity 180ms ease, background-color 180ms ease, transform 220ms var(--ease-out-expo);
 }
 
 @media (hover: hover) {
-  .collage-arrow:not(:disabled):hover { opacity: 1; }
-  #collagePrev:not(:disabled):hover { transform: translateX(-1.5px); }
-  #collageNext:not(:disabled):hover { transform: translateX(1.5px); }
+  .collage-arrow:not(:disabled):hover {
+    opacity: 1;
+    background: rgba(17, 17, 17, 0.06);
+  }
+  #collagePrev:not(:disabled):hover svg { transform: translateX(-1.5px); }
+  #collageNext:not(:disabled):hover svg { transform: translateX(1.5px); }
 }
 
-.collage-arrow:not(:disabled):active { transform: scale(0.92); }
-.collage-arrow:disabled { opacity: 0.22; cursor: default; }
+.collage-arrow svg { transition: transform 220ms var(--ease-out-expo); }
+
+.collage-arrow:not(:disabled):active,
+.collage-arrow:not(:disabled).is-pressed {
+  opacity: 1;
+  background: rgba(17, 17, 17, 0.11);
+  transform: scale(0.88);
+}
+
+.collage-arrow:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.collage-arrow:disabled { opacity: 0.22; cursor: default; background: transparent; }
 
 .site-footer { border-top: 1px solid var(--hairline); padding: 132px 0 180px; }
 
@@ -839,7 +856,7 @@ html.fonts-ready .h-word { animation: wordSettle 0.72s var(--ease-out-expo) var(
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .plate-media video, .photo-tile video, .ref-hover-pill, .collage-arrow { transition: none !important; }
+  .plate-media video, .photo-tile video, .ref-hover-pill, .collage-arrow, .collage-arrow svg { transition: none !important; }
   .rise, .h-word, .reveal, .collage-track, .collage-footer, .photo-tile, .caption-stage, .caption-footer, .work-footnote,
   .refs-inner .chapter-cue, .refs-inner .ref-divider, .refs-inner .ref-switcher,
   .refs-inner .refs-footnote, .q-word {

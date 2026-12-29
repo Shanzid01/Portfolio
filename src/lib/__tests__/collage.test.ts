@@ -106,5 +106,19 @@ describe('formatLatelyColophon', () => {
     expect(formatLatelyColophon([makeItem('a', 1000, 1000, '', 0), makeItem('b', 1000, 1000, 'bad', NaN)])).toBe(
       '2 photos',
     );
+    expect(
+      formatLatelyColophon([
+        makeItem('a', 1000, 1000, '', Date.UTC(2026, 0, 15)),
+        makeItem('b', 1000, 1000, 'invalid', Date.UTC(2026, 11, 20)),
+      ]),
+    ).toBe('2 photos \u00b7 Jan\u2013Dec 2026');
+    expect(
+      formatLatelyColophon([
+        makeItem('a', 1000, 1000, '2026-00-01', 0),
+        makeItem('b', 1000, 1000, '2026-13-01', 0),
+        makeItem('c', 1000, 1000, '1969-12-31', 0),
+        makeItem('d', 1000, 1000, '', 1e20),
+      ]),
+    ).toBe('4 photos');
   });
 });
