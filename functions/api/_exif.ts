@@ -47,7 +47,7 @@ const MP4_BRANDS = [
 ];
 const FREE_TYPE = ascii('free');
 const MP4_STRIP_BOXES = new Set(['udta', 'meta', 'uuid', 'meco']);
-const MP4_KEEP_HANDLERS = new Set(['vide', 'soun']);
+const MP4_KEEP_HANDLERS = new Set(['vide']);
 const PNG_KEEP_CHUNKS = new Set([
   'IHDR', 'PLTE', 'IDAT', 'IEND',
   'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'pHYs', 'bKGD', 'sBIT',
@@ -421,20 +421,23 @@ function fillIfInsideMdat(
   start: number,
   end: number,
   mdatRanges: readonly { start: number; end: number }[],
-): void {
-  if (end <= start) return;
+): boolean {
+  if (end <= start) return true;
+  if (start < 0 || end > out.length) return false;
   for (const mdat of mdatRanges) {
     if (start >= mdat.start && end <= mdat.end) {
       out.fill(0, start, end);
-      return;
+      return true;
     }
   }
+  return false;
 }
 
 function wipeTrackSamplesInMdat(
   out: Uint8Array,
   trak: Mp4Box,
   mdatRanges: readonly { start: number; end: number }[],
+  handler: string | null,
 ): boolean {
   const mdia = findChildBox(out, trak.start + trak.headerSize, trak.end, 'mdia');
   if (mdia.status === 'corrupt') return false;
@@ -464,6 +467,7 @@ function wipeTrackSamplesInMdat(
   const uniformSize = readU32(out, stszBody + 4, false);
   const declaredSamples = readU32(out, stszBody + 8, false);
   if (declaredSamples === 0) return true;
+  if (handler === 'soun' && uniformSize > 0) return false;
 
   const availableEntries = Math.floor((stsz.box.end - (stszBody + 12)) / 4);
   if (uniformSize === 0 && declaredSamples > availableEntries) return false;
@@ -491,18 +495,20 @@ function wipeTrackSamplesInMdat(
     return false;
   }
 
+  if (stsc.status !== 'found') return false;
   const stscRuns: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
-  if (stsc.status === 'found') {
-    const body = stsc.box.start + stsc.box.headerSize;
-    if (body + 8 > stsc.box.end) return false;
-    const count = readU32(out, body + 4, false);
-    if (body + 8 + count * 12 > stsc.box.end) return false;
-    for (let i = 0; i < count; i++) {
-      stscRuns.push({
-        firstChunk: readU32(out, body + 8 + i * 12, false),
-        samplesPerChunk: readU32(out, body + 12 + i * 12, false),
-      });
-    }
+  const stscBody = stsc.box.start + stsc.box.headerSize;
+  if (stscBody + 8 > stsc.box.end) return false;
+  const stscCount = readU32(out, stscBody + 4, false);
+  if (stscCount === 0 || stscBody + 8 + stscCount * 12 > stsc.box.end) return false;
+  let prevFirst = 0;
+  for (let i = 0; i < stscCount; i++) {
+    const firstChunk = readU32(out, stscBody + 8 + i * 12, false);
+    const samplesPerChunk = readU32(out, stscBody + 12 + i * 12, false);
+    if (samplesPerChunk === 0 || firstChunk <= prevFirst) return false;
+    if (i === 0 && firstChunk !== 1) return false;
+    prevFirst = firstChunk;
+    stscRuns.push({ firstChunk, samplesPerChunk });
   }
 
   let sampleIdx = 0;
@@ -512,24 +518,25 @@ function wipeTrackSamplesInMdat(
     while (runIdx + 1 < stscRuns.length && stscRuns[runIdx + 1]!.firstChunk <= chunkNum) {
       runIdx++;
     }
-    const perChunk = Math.min(stscRuns[runIdx]?.samplesPerChunk ?? 1, sampleCount - sampleIdx);
+    const perChunk = Math.min(stscRuns[runIdx]!.samplesPerChunk, sampleCount - sampleIdx);
     let byteCursor = chunkOffsets[chunkIdx]!;
     if (uniformSize > 0) {
+      if (perChunk > Math.floor((out.length - byteCursor) / uniformSize)) return false;
       const chunkBytes = perChunk * uniformSize;
-      fillIfInsideMdat(out, byteCursor, Math.min(out.length, byteCursor + chunkBytes), mdatRanges);
+      if (!fillIfInsideMdat(out, byteCursor, byteCursor + chunkBytes, mdatRanges)) return false;
       sampleIdx += perChunk;
       continue;
     }
 
     for (let s = 0; s < perChunk && sampleIdx < sampleCount; s++, sampleIdx++) {
-      if (byteCursor >= out.length) break;
       const sz = readU32(out, stszBody + 12 + sampleIdx * 4, false);
+      if (sz > out.length - byteCursor) return false;
       const end = byteCursor + sz;
-      fillIfInsideMdat(out, byteCursor, end, mdatRanges);
+      if (!fillIfInsideMdat(out, byteCursor, end, mdatRanges)) return false;
       byteCursor = end;
     }
   }
-  return true;
+  return sampleIdx === sampleCount;
 }
 
 function scrubMp4Container(
@@ -544,13 +551,14 @@ function scrubMp4Container(
   while (pos < end) {
     const box = readMp4Box(out, pos, end);
     if (!box) return false;
+    if (box.type === 'mvex' || box.type === 'moof') return false;
     if (MP4_STRIP_BOXES.has(box.type)) {
       wipeMp4BoxToFree(out, box);
     } else if (box.type === 'trak') {
       const h = readTrackHandler(out, box);
       if (h.status === 'corrupt') return false;
       if (h.status === 'missing' || !MP4_KEEP_HANDLERS.has(h.handler)) {
-        if (!wipeTrackSamplesInMdat(out, box, mdatRanges)) return false;
+        if (!wipeTrackSamplesInMdat(out, box, mdatRanges, h.status === 'ok' ? h.handler : null)) return false;
         wipeMp4BoxToFree(out, box);
       } else if (!scrubMp4Container(out, box.start + box.headerSize, box.end, mdatRanges, depth + 1)) {
         return false;
@@ -576,6 +584,7 @@ export function stripMp4Metadata(input: Uint8Array, inPlace = false): Uint8Array
   while (pos < out.length) {
     const box = readMp4Box(out, pos, out.length);
     if (!box) return null;
+    if (box.type === 'moof') return null;
     if (box.type === 'ftyp') sawFtyp = true;
     else if (box.type === 'moov') sawMoov = true;
     else if (box.type === 'mdat') mdatRanges.push({ start: box.start + box.headerSize, end: box.end });
