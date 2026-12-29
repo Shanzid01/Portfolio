@@ -89,29 +89,29 @@ describe('packCollageColumns', () => {
 describe('formatLatelyColophon', () => {
   it('formats empty, single-month, same-year, cross-year, and missing-date albums cleanly', () => {
     expect(formatLatelyColophon([])).toBe('');
-    expect(formatLatelyColophon([makeItem('a', 1000, 1000, '2026-12-19')])).toBe('1 photo \u00b7 Dec 2026');
+    expect(formatLatelyColophon([makeItem('a', 1000, 1000, '2026-12-19')])).toBe('1 moment \u00b7 Dec 2026');
     expect(
       formatLatelyColophon([
         makeItem('a', 1000, 1000, '2026-12-19'),
         makeItem('b', 1000, 1000, '2026-07-09'),
         makeItem('c', 1000, 1000, '2026-10-03'),
       ]),
-    ).toBe('3 photos \u00b7 Jul\u2013Dec 2026');
+    ).toBe('3 moments \u00b7 Jul\u2013Dec 2026');
     expect(
       formatLatelyColophon([
         makeItem('a', 1000, 1000, '2026-12-19'),
         makeItem('b', 1000, 1000, '2025-11-04'),
       ]),
-    ).toBe('2 photos \u00b7 Nov 2025\u2013Dec 2026');
+    ).toBe('2 moments \u00b7 Nov 2025\u2013Dec 2026');
     expect(formatLatelyColophon([makeItem('a', 1000, 1000, '', 0), makeItem('b', 1000, 1000, 'bad', NaN)])).toBe(
-      '2 photos',
+      '2 moments',
     );
     expect(
       formatLatelyColophon([
         makeItem('a', 1000, 1000, '', Date.UTC(2026, 0, 15)),
         makeItem('b', 1000, 1000, 'invalid', Date.UTC(2026, 11, 20)),
       ]),
-    ).toBe('2 photos \u00b7 Jan\u2013Dec 2026');
+    ).toBe('2 moments \u00b7 Jan\u2013Dec 2026');
     expect(
       formatLatelyColophon([
         makeItem('a', 1000, 1000, '2026-00-01', 0),
@@ -119,6 +119,6 @@ describe('formatLatelyColophon', () => {
         makeItem('c', 1000, 1000, '1969-12-31', 0),
         makeItem('d', 1000, 1000, '', 1e20),
       ]),
-    ).toBe('4 photos');
+    ).toBe('4 moments');
   });
 });

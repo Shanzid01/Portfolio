@@ -241,20 +241,15 @@ export function mountLatelyCollage(motion: MotionController): void {
       }
     };
 
+    const isArrowDisabled = (btn: HTMLButtonElement | null) => !btn || btn.getAttribute('aria-disabled') === 'true';
+
     const syncArrows = () => {
       arrowRaf = 0;
       const maxScroll = Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
       const prevDisabled = scroller!.scrollLeft <= 2;
       const nextDisabled = maxScroll <= 2 || scroller!.scrollLeft >= maxScroll - 2;
-      if (prevBtn && !prevDisabled) prevBtn.disabled = false;
-      if (nextBtn && !nextDisabled) nextBtn.disabled = false;
-      if (prevBtn && prevDisabled && document.activeElement === prevBtn && nextBtn && !nextDisabled) {
-        nextBtn.focus({ preventScroll: true });
-      } else if (nextBtn && nextDisabled && document.activeElement === nextBtn && prevBtn && !prevDisabled) {
-        prevBtn.focus({ preventScroll: true });
-      }
-      if (prevBtn) prevBtn.disabled = prevDisabled;
-      if (nextBtn) nextBtn.disabled = nextDisabled;
+      if (prevBtn) prevBtn.setAttribute('aria-disabled', String(prevDisabled));
+      if (nextBtn) nextBtn.setAttribute('aria-disabled', String(nextDisabled));
     };
 
     const scheduleArrowSync = () => {
@@ -310,7 +305,7 @@ export function mountLatelyCollage(motion: MotionController): void {
 
     const arrowPulseTimers = new WeakMap<HTMLButtonElement, number>();
     const pulseArrow = (btn: HTMLButtonElement | null) => {
-      if (!btn || btn.disabled) return;
+      if (!btn || isArrowDisabled(btn)) return;
       window.clearTimeout(arrowPulseTimers.get(btn));
       btn.classList.add('is-pressed');
       arrowPulseTimers.set(btn, window.setTimeout(() => {
@@ -325,13 +320,17 @@ export function mountLatelyCollage(motion: MotionController): void {
         stopCoast();
         return;
       }
-      if (!coastLastNow) coastLastNow = now;
+      if (!coastLastNow) {
+        coastLastNow = now;
+        coastRaf = requestAnimationFrame(coastFrame);
+        return;
+      }
       const dt = Math.min((now - coastLastNow) / 1000, 0.05);
       coastLastNow = now;
       const maxScroll = Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
       coastPos = clamp(coastPos + coastVel * dt, 0, maxScroll);
       scroller!.scrollLeft = coastPos;
-      if (coastPos <= 0 || coastPos >= maxScroll) {
+      if (maxScroll <= 0 || (coastPos <= 0 && coastVel < 0) || (coastPos >= maxScroll && coastVel > 0)) {
         stopCoast();
         return;
       }
@@ -456,11 +455,19 @@ export function mountLatelyCollage(motion: MotionController): void {
 
     prevBtn?.addEventListener('pointerdown', () => pulseArrow(prevBtn));
     nextBtn?.addEventListener('pointerdown', () => pulseArrow(nextBtn));
-    prevBtn?.addEventListener('click', (e) => { if (e.detail === 0) pulseArrow(prevBtn); stepBy(-1); });
-    nextBtn?.addEventListener('click', (e) => { if (e.detail === 0) pulseArrow(nextBtn); stepBy(1); });
+    prevBtn?.addEventListener('click', (e) => {
+      if (isArrowDisabled(prevBtn)) return;
+      if (e.detail === 0) pulseArrow(prevBtn);
+      stepBy(-1);
+    });
+    nextBtn?.addEventListener('click', (e) => {
+      if (isArrowDisabled(nextBtn)) return;
+      if (e.detail === 0) pulseArrow(nextBtn);
+      stepBy(1);
+    });
 
     document.addEventListener('keydown', (e) => {
-      if (!isKeyboardInView || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if ((!isKeyboardInView && document.activeElement !== scroller) || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if ((e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') || isArrowControlFocused()) return;
       e.preventDefault();
       stepBy(e.key === 'ArrowRight' ? 1 : -1);
@@ -469,9 +476,6 @@ export function mountLatelyCollage(motion: MotionController): void {
     const ro = new ResizeObserver(scheduleArrowSync);
     ro.observe(scroller!);
     ro.observe(track!);
-    track!.addEventListener('transitionend', (e) => {
-      if (e.target === track && e.propertyName === 'transform') scheduleArrowSync();
-    });
 
     new IntersectionObserver(
       (entries) => {

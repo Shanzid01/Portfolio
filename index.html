@@ -215,17 +215,17 @@
           <p class="lately-note">Outside work, I spend my time playing with my two&nbsp;cats and keeping up with the stock&nbsp;market.</p>
           <p class="lately-note">I also enjoy going on long&nbsp;walks exploring Toronto.</p>
         </div>
-        <div class="collage-scroller" id="collageScroller" role="region" aria-label="Recent photos from life" hidden>
+        <div class="collage-scroller" id="collageScroller" tabindex="0" role="region" aria-label="Recent moments from life" hidden>
           <div class="collage-track" id="collageTrack"></div>
         </div>
         <div class="spine">
           <div class="collage-footer" id="collageFooter" hidden>
             <span class="collage-colophon" id="collageColophon"></span>
-            <div class="collage-arrows" role="group" aria-label="Browse recent photos">
-              <button class="collage-arrow" id="collagePrev" type="button" aria-label="Previous photos" disabled>
+            <div class="collage-arrows" role="group" aria-label="Browse recent moments">
+              <button class="collage-arrow" id="collagePrev" type="button" aria-label="Previous moments" aria-controls="collageScroller" aria-disabled="true">
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.5 8 H3.5 M7 4.5 L3.5 8 L7 11.5"/></svg>
               </button>
-              <button class="collage-arrow" id="collageNext" type="button" aria-label="Next photos">
+              <button class="collage-arrow" id="collageNext" type="button" aria-label="Next moments" aria-controls="collageScroller" aria-disabled="false">
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8 H12.5 M9 4.5 L12.5 8 L9 11.5"/></svg>
               </button>
             </div>

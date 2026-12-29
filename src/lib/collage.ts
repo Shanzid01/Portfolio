@@ -93,7 +93,7 @@ function parseYearMonth(item: LatelyItem): { year: number; month: number } | nul
 export function formatLatelyColophon(items: readonly LatelyItem[]): string {
   const count = items.length;
   if (!count) return '';
-  const label = count === 1 ? '1 photo' : `${count} photos`;
+  const label = count === 1 ? '1 moment' : `${count} moments`;
 
   let minYM: { year: number; month: number } | null = null;
   let maxYM: { year: number; month: number } | null = null;
