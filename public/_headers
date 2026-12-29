@@ -7,6 +7,9 @@
 /media/*
   Cache-Control: public, max-age=86400, stale-while-revalidate=604800
 
+https://portfolio-d11.pages.dev/*
+  X-Robots-Tag: noindex
+
 /*
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
