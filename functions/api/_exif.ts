@@ -53,6 +53,7 @@ const PNG_KEEP_CHUNKS = new Set([
   'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'pHYs', 'bKGD', 'sBIT',
 ]);
 const MAX_MP4_BOX_DEPTH = 12;
+const MAX_MP4_MDAT_BOXES = 64;
 
 function startsWithBytes(
   bytes: Uint8Array,
@@ -258,8 +259,24 @@ export function stripJpegMetadata(input: Uint8Array): Uint8Array | null {
       continue;
     }
 
-    const isNonJfifApp0 =
-      marker === MARKER_APP0 && !startsWithBytes(input, payloadOffset, payloadLen, JFIF_PREFIX);
+    if (marker === MARKER_APP0) {
+      if (startsWithBytes(input, payloadOffset, payloadLen, JFIF_PREFIX) && payloadLen >= 14) {
+        if (payloadLen === 14 && input[payloadOffset + 12] === 0 && input[payloadOffset + 13] === 0) {
+          kept.push(input.subarray(markerStart, segEnd));
+        } else {
+          const cleanApp0 = new Uint8Array(18);
+          cleanApp0[0] = 0xff;
+          cleanApp0[1] = MARKER_APP0;
+          cleanApp0[2] = 0x00;
+          cleanApp0[3] = 0x10;
+          cleanApp0.set(input.subarray(payloadOffset, payloadOffset + 12), 4);
+          kept.push(cleanApp0);
+        }
+      }
+      pos = segEnd;
+      continue;
+    }
+
     const isNonIccApp2 =
       marker === MARKER_APP2 && !startsWithBytes(input, payloadOffset, payloadLen, ICC_PROFILE_PREFIX);
     const isAdobeApp14 =
@@ -267,9 +284,10 @@ export function stripJpegMetadata(input: Uint8Array): Uint8Array | null {
       payloadLen === ADOBE_APP14_PAYLOAD_LENGTH &&
       startsWithBytes(input, payloadOffset, payloadLen, ADOBE_PREFIX);
     const isOtherApp = marker >= MARKER_APP3 && marker <= MARKER_APP15 && !isAdobeApp14;
+    const isReserved = marker >= 0xf0 && marker <= 0xfd;
     const isComment = marker === MARKER_COM;
 
-    if (!isNonJfifApp0 && !isNonIccApp2 && !isOtherApp && !isComment) {
+    if (!isNonIccApp2 && !isOtherApp && !isReserved && !isComment) {
       kept.push(input.subarray(markerStart, segEnd));
     }
 
@@ -294,9 +312,11 @@ export function stripPngMetadata(input: Uint8Array): Uint8Array | null {
     const chunkType = readFourCC(input, pos + 4);
     const chunkEnd = pos + 12 + dataLen;
     if (!sawIhdr) {
-      if (chunkType !== 'IHDR') return null;
+      if (chunkType !== 'IHDR' || dataLen !== 13) return null;
       sawIhdr = true;
     }
+
+    if (chunkType === 'IEND' && dataLen !== 0) return null;
 
     if (PNG_KEEP_CHUNKS.has(chunkType)) {
       kept.push(input.subarray(pos, chunkEnd));
@@ -421,12 +441,16 @@ function fillIfInsideMdat(
   start: number,
   end: number,
   mdatRanges: readonly { start: number; end: number }[],
+  budget: { remaining: number },
 ): boolean {
   if (end <= start) return true;
   if (start < 0 || end > out.length) return false;
+  const len = end - start;
+  if (len > budget.remaining) return false;
   for (const mdat of mdatRanges) {
     if (start >= mdat.start && end <= mdat.end) {
       out.fill(0, start, end);
+      budget.remaining -= len;
       return true;
     }
   }
@@ -438,6 +462,7 @@ function wipeTrackSamplesInMdat(
   trak: Mp4Box,
   mdatRanges: readonly { start: number; end: number }[],
   handler: string | null,
+  budget: { remaining: number },
 ): boolean {
   const mdia = findChildBox(out, trak.start + trak.headerSize, trak.end, 'mdia');
   if (mdia.status === 'corrupt') return false;
@@ -473,24 +498,22 @@ function wipeTrackSamplesInMdat(
   if (uniformSize === 0 && declaredSamples > availableEntries) return false;
   const sampleCount = uniformSize > 0 ? declaredSamples : Math.min(declaredSamples, availableEntries);
 
-  const chunkOffsets: number[] = [];
+  let chunkCount = 0;
+  let chunkTableBase = 0;
+  let isCo64 = false;
   if (stco.status === 'found') {
     const body = stco.box.start + stco.box.headerSize;
     if (body + 8 > stco.box.end) return false;
-    const count = readU32(out, body + 4, false);
-    if (body + 8 + count * 4 > stco.box.end) return false;
-    for (let i = 0; i < count; i++) chunkOffsets.push(readU32(out, body + 8 + i * 4, false));
+    chunkCount = readU32(out, body + 4, false);
+    if (body + 8 + chunkCount * 4 > stco.box.end) return false;
+    chunkTableBase = body + 8;
   } else if (co64.status === 'found') {
     const body = co64.box.start + co64.box.headerSize;
     if (body + 8 > co64.box.end) return false;
-    const count = readU32(out, body + 4, false);
-    if (body + 8 + count * 8 > co64.box.end) return false;
-    for (let i = 0; i < count; i++) {
-      const hi = readU32(out, body + 8 + i * 8, false);
-      const lo = readU32(out, body + 12 + i * 8, false);
-      if (hi > 0x001fffff) return false;
-      chunkOffsets.push(hi * 0x100000000 + lo);
-    }
+    chunkCount = readU32(out, body + 4, false);
+    if (body + 8 + chunkCount * 8 > co64.box.end) return false;
+    chunkTableBase = body + 8;
+    isCo64 = true;
   } else {
     return false;
   }
@@ -513,17 +536,26 @@ function wipeTrackSamplesInMdat(
 
   let sampleIdx = 0;
   let runIdx = 0;
-  for (let chunkIdx = 0; chunkIdx < chunkOffsets.length && sampleIdx < sampleCount; chunkIdx++) {
+  for (let chunkIdx = 0; chunkIdx < chunkCount && sampleIdx < sampleCount; chunkIdx++) {
     const chunkNum = chunkIdx + 1;
     while (runIdx + 1 < stscRuns.length && stscRuns[runIdx + 1]!.firstChunk <= chunkNum) {
       runIdx++;
     }
     const perChunk = Math.min(stscRuns[runIdx]!.samplesPerChunk, sampleCount - sampleIdx);
-    let byteCursor = chunkOffsets[chunkIdx]!;
+    let byteCursor: number;
+    if (isCo64) {
+      const hi = readU32(out, chunkTableBase + chunkIdx * 8, false);
+      const lo = readU32(out, chunkTableBase + chunkIdx * 8 + 4, false);
+      if (hi > 0x001fffff) return false;
+      byteCursor = hi * 0x100000000 + lo;
+    } else {
+      byteCursor = readU32(out, chunkTableBase + chunkIdx * 4, false);
+    }
+
     if (uniformSize > 0) {
       if (perChunk > Math.floor((out.length - byteCursor) / uniformSize)) return false;
       const chunkBytes = perChunk * uniformSize;
-      if (!fillIfInsideMdat(out, byteCursor, byteCursor + chunkBytes, mdatRanges)) return false;
+      if (!fillIfInsideMdat(out, byteCursor, byteCursor + chunkBytes, mdatRanges, budget)) return false;
       sampleIdx += perChunk;
       continue;
     }
@@ -532,7 +564,7 @@ function wipeTrackSamplesInMdat(
       const sz = readU32(out, stszBody + 12 + sampleIdx * 4, false);
       if (sz > out.length - byteCursor) return false;
       const end = byteCursor + sz;
-      if (!fillIfInsideMdat(out, byteCursor, end, mdatRanges)) return false;
+      if (!fillIfInsideMdat(out, byteCursor, end, mdatRanges, budget)) return false;
       byteCursor = end;
     }
   }
@@ -544,6 +576,7 @@ function scrubMp4Container(
   start: number,
   end: number,
   mdatRanges: readonly { start: number; end: number }[],
+  budget: { remaining: number },
   depth: number,
 ): boolean {
   if (depth > MAX_MP4_BOX_DEPTH) return false;
@@ -558,13 +591,21 @@ function scrubMp4Container(
       const h = readTrackHandler(out, box);
       if (h.status === 'corrupt') return false;
       if (h.status === 'missing' || !MP4_KEEP_HANDLERS.has(h.handler)) {
-        if (!wipeTrackSamplesInMdat(out, box, mdatRanges, h.status === 'ok' ? h.handler : null)) return false;
+        if (!wipeTrackSamplesInMdat(out, box, mdatRanges, h.status === 'ok' ? h.handler : null, budget)) return false;
         wipeMp4BoxToFree(out, box);
-      } else if (!scrubMp4Container(out, box.start + box.headerSize, box.end, mdatRanges, depth + 1)) {
+      } else if (!scrubMp4Container(out, box.start + box.headerSize, box.end, mdatRanges, budget, depth + 1)) {
         return false;
       }
-    } else if (box.type === 'moov' || box.type === 'mdia' || box.type === 'minf' || box.type === 'stbl') {
-      if (!scrubMp4Container(out, box.start + box.headerSize, box.end, mdatRanges, depth + 1)) {
+    } else if (
+      box.type === 'moov' ||
+      box.type === 'mdia' ||
+      box.type === 'minf' ||
+      box.type === 'stbl' ||
+      box.type === 'edts' ||
+      box.type === 'dinf' ||
+      box.type === 'tref'
+    ) {
+      if (!scrubMp4Container(out, box.start + box.headerSize, box.end, mdatRanges, budget, depth + 1)) {
         return false;
       }
     }
@@ -577,6 +618,7 @@ export function stripMp4Metadata(input: Uint8Array, inPlace = false): Uint8Array
   if (!isMp4Bytes(input)) return null;
   const out = inPlace ? input : input.slice();
   const mdatRanges: Array<{ start: number; end: number }> = [];
+  let totalMdatBytes = 0;
   let sawFtyp = false;
   let sawMoov = false;
   let pos = 0;
@@ -587,12 +629,17 @@ export function stripMp4Metadata(input: Uint8Array, inPlace = false): Uint8Array
     if (box.type === 'moof') return null;
     if (box.type === 'ftyp') sawFtyp = true;
     else if (box.type === 'moov') sawMoov = true;
-    else if (box.type === 'mdat') mdatRanges.push({ start: box.start + box.headerSize, end: box.end });
+    else if (box.type === 'mdat') {
+      if (mdatRanges.length >= MAX_MP4_MDAT_BOXES) return null;
+      const start = box.start + box.headerSize;
+      mdatRanges.push({ start, end: box.end });
+      totalMdatBytes += box.end - start;
+    }
     pos = box.end;
   }
 
   if (!sawFtyp || !sawMoov || pos !== out.length) return null;
-  if (!scrubMp4Container(out, 0, out.length, mdatRanges, 0)) return null;
+  if (!scrubMp4Container(out, 0, out.length, mdatRanges, { remaining: totalMdatBytes }, 0)) return null;
   return out;
 }
 
@@ -609,7 +656,7 @@ export function parseByteRange(header: string, totalLength: number): ByteRangePa
   if (totalLength <= 0) return 'invalid';
 
   const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
-  if (!match) return 'invalid';
+  if (!match) return 'ignore';
   const [, rawStart, rawEnd] = match;
   if (!rawStart && !rawEnd) return 'invalid';
 

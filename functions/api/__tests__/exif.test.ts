@@ -469,11 +469,51 @@ describe('stripMp4Metadata', () => {
     const overflowStsz = mp4Box('stsz', [0, 0, 0, 0, ...u32be(0x7fffffff), ...u32be(4)]);
     const overflowTrak = mp4Box('trak', mp4Box('mdia', [...stz2Hdlr, ...mp4Box('minf', mp4Box('stbl', [...overflowStsz, ...pcmStco, ...pcmStsc]))]));
     expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', overflowTrak), ...mdat]))).toBeNull();
+
+    const overlapRuns: Array<[number, number]> = [[1, 1]];
+    const probeOverlap = makeVariableTrackBox('soun', [0, 0, 0], [12, 12, 12], overlapRuns);
+    const overlapOff = ftyp.length + mp4Box('moov', probeOverlap).length + 8;
+    const overlapTrak = makeVariableTrackBox('soun', [overlapOff, overlapOff, overlapOff], [12, 12, 12], overlapRuns);
+    expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', overlapTrak), ...mdat]))).toBeNull();
+  });
+});
+
+describe('hardened JPEG APP0 JFIF thumbnail & PNG IEND checks', () => {
+  it('strips embedded RGB thumbnail from APP0 JFIF and drops reserved 0xF0 markers while rejecting non-empty PNG IEND', () => {
+    const jfifWithThumb = [
+      ...asciiBytes('JFIF\0'),
+      1, 2, 0, 0, 1, 0, 1,
+      2, 2,
+      ...asciiBytes('SECRET_THUMB'),
+    ];
+    const len = jfifWithThumb.length + 2;
+    const jpeg = new Uint8Array([
+      0xff, 0xd8,
+      0xff, 0xe0, (len >> 8) & 0xff, len & 0xff, ...jfifWithThumb,
+      0xff, 0xf2, 0x00, 0x06, ...asciiBytes('HIDE'),
+      0xff, 0xda, 0x00, 0x04, 0x01, 0x02, 0xaa, 0xbb,
+      0xff, 0xd9,
+    ]);
+    const clean = stripJpegMetadata(jpeg)!;
+    expect(clean).not.toBeNull();
+    const text = new TextDecoder('latin1').decode(clean);
+    expect(text).toContain('JFIF');
+    expect(text).not.toContain('SECRET_THUMB');
+    expect(text).not.toContain('HIDE');
+    expect(clean[18]).toBe(0);
+    expect(clean[19]).toBe(0);
+
+    const badPng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      ...u32be(13), ...asciiBytes('IHDR'), ...new Array(13).fill(1), 0, 0, 0, 0,
+      ...u32be(4), ...asciiBytes('IEND'), ...asciiBytes('LEAK'), 0, 0, 0, 0,
+    ]);
+    expect(stripPngMetadata(badPng)).toBeNull();
   });
 });
 
 describe('parseByteRange', () => {
-  it('parses closed, open-ended, suffix, and clamped ranges, ignores unknown/multi-ranges, and flags unsatisfiable ranges as invalid', () => {
+  it('parses closed, open-ended, suffix, and clamped ranges, ignores unknown/malformed/multi-ranges, and flags unsatisfiable ranges as invalid', () => {
     expect(parseByteRange('bytes=0-1', 100)).toEqual({ start: 0, end: 1 });
     expect(parseByteRange('bytes=50-', 100)).toEqual({ start: 50, end: 99 });
     expect(parseByteRange('bytes=-10', 100)).toEqual({ start: 90, end: 99 });
@@ -481,6 +521,7 @@ describe('parseByteRange', () => {
 
     expect(parseByteRange('bytes=0-1,2-3', 100)).toBe('ignore');
     expect(parseByteRange('items=0-1', 100)).toBe('ignore');
+    expect(parseByteRange('bytes=abc', 100)).toBe('ignore');
 
     expect(parseByteRange('bytes=100-120', 100)).toBe('invalid');
     expect(parseByteRange('bytes=50-20', 100)).toBe('invalid');

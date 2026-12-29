@@ -8,8 +8,8 @@ import {
   type ICloudEnv,
 } from './_icloud';
 
-const FEED_EDGE_TTL_SEC = 900;
-const FEED_CLIENT_CACHE = 'private, max-age=600';
+const FEED_EDGE_TTL_SEC = 60;
+const FEED_CLIENT_CACHE = 'private, max-age=30';
 
 export const onRequestGet: PagesFunction<ICloudEnv> = async ({ request, env, waitUntil }) => {
   if (!isSameOriginApiRequest(request)) {
@@ -24,19 +24,20 @@ export const onRequestGet: PagesFunction<ICloudEnv> = async ({ request, env, wai
     );
   }
 
-  const cache = getEdgeCache();
+  const cache = await getEdgeCache();
   const cacheKey = cache
     ? new Request(new URL(`/_internal/lately-feed?v=1&t=${await tokenTag(token)}`, request.url).toString(), {
         method: 'GET',
       })
     : null;
   const cached = cache && cacheKey ? await cache.match(cacheKey) : undefined;
-  if (cached) {
+  if (cached && cached.status === 200 && cached.headers.get('Content-Type')?.includes('application/json')) {
     return new Response(cached.body, {
       status: cached.status,
       headers: buildClientHeaders(cached.headers, FEED_CLIENT_CACHE),
     });
   }
+  if (cached) await cached.body?.cancel();
 
   try {
     const photos = await getAlbumManifest(token, request.url, waitUntil);

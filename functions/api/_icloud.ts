@@ -78,13 +78,18 @@ interface ParsedAlbumSource {
   token: string;
 }
 
-const ICLOUD_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.icloud\.com$/i;
+export const PHOTO_GUID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+const CLOUDKIT_HOST_RE = /^(?:p\d+-)?ckdatabasews\.icloud\.com$/i;
+const SHAREDSTREAMS_HOST_RE = /^(?:p\d+-)?sharedstreams\.icloud\.com$/i;
 const ALBUM_TOKEN_RE = /^[A-Za-z0-9_-]{3,64}$/;
 const VIDEO_KEY_RE = /^(\d+)p$/i;
 const MAX_PARTITION_REDIRECTS = 2;
 const MAX_VIDEO_DERIVATIVE_BYTES = 20 * 1024 * 1024;
-const MAX_CLOUDKIT_ALBUM_ITEMS = 50;
-const MANIFEST_CACHE_TTL_SEC = 600;
+const MAX_ALBUM_ITEMS = 50;
+const ICLOUD_FETCH_TIMEOUT_MS = 8_000;
+const MANIFEST_CACHE_TTL_SEC = 60;
+const EDGE_CACHE_NAME = 'lately-internal-v1';
 const CLOUDKIT_ROOT_HOST = 'ckdatabasews.icloud.com';
 const CLOUDKIT_DB_PATH = '/database/1/com.apple.photos.cloud/production';
 
@@ -180,15 +185,16 @@ function pickCloudKitImage(
   assetFields: Record<string, CloudKitField>,
   masterFields: Record<string, CloudKitField>,
 ) {
-  for (const prefix of ['resJPEGMed', 'resJPEGFull', 'resJPEGThumb']) {
-    const candidate = pickCloudKitAsset(assetFields, prefix, 'public.jpeg');
-    if (candidate) return candidate;
+  for (const prefix of ['resJPEGMed', 'resJPEGFull']) {
+    const assetCandidate = pickCloudKitAsset(assetFields, prefix, 'public.jpeg');
+    if (assetCandidate) return assetCandidate;
+    const masterCandidate = pickCloudKitAsset(masterFields, prefix, 'public.jpeg');
+    if (masterCandidate) return masterCandidate;
   }
-  for (const prefix of ['resJPEGMed', 'resJPEGFull', 'resJPEGThumb']) {
-    const candidate = pickCloudKitAsset(masterFields, prefix, 'public.jpeg');
-    if (candidate) return candidate;
-  }
-  return null;
+  return (
+    pickCloudKitAsset(assetFields, 'resJPEGThumb', 'public.jpeg') ??
+    pickCloudKitAsset(masterFields, 'resJPEGThumb', 'public.jpeg')
+  );
 }
 
 function pickCloudKitVideo(masterFields: Record<string, CloudKitField>) {
@@ -207,6 +213,8 @@ async function postCloudKitJson<T>(url: string, body: unknown): Promise<T> {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(ICLOUD_FETCH_TIMEOUT_MS),
   });
   if (!res.ok) {
     await res.body?.cancel();
@@ -223,7 +231,13 @@ function resolveCloudKitHost(rawPartition: string | undefined): string {
   } catch {
     throw new Error('Invalid CloudKit partition URL');
   }
-  if (parsed.protocol !== 'https:' || !ICLOUD_HOST_RE.test(parsed.hostname)) {
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port !== '' ||
+    !CLOUDKIT_HOST_RE.test(parsed.hostname)
+  ) {
     throw new Error('Untrusted CloudKit partition host');
   }
   return parsed.hostname;
@@ -280,7 +294,7 @@ async function fetchCloudKitAlbumPhotos(token: string): Promise<ResolvedAlbumPho
         },
       ],
     },
-    resultsLimit: MAX_CLOUDKIT_ALBUM_ITEMS * 2,
+    resultsLimit: MAX_ALBUM_ITEMS * 2,
     zoneID,
   });
 
@@ -294,7 +308,7 @@ async function fetchCloudKitAlbumPhotos(token: string): Promise<ResolvedAlbumPho
 
   const resolved: ResolvedAlbumPhoto[] = [];
   for (const rec of records) {
-    if (rec.recordType !== 'CPLAsset' || rec.deleted || !rec.fields) continue;
+    if (rec.recordType !== 'CPLAsset' || rec.deleted || !rec.fields || !PHOTO_GUID_RE.test(rec.recordName)) continue;
     const af = rec.fields;
     if (fieldNumber(af, 'isHidden') === 1 || fieldNumber(af, 'trashReason') > 0) continue;
 
@@ -314,8 +328,9 @@ async function fetchCloudKitAlbumPhotos(token: string): Promise<ResolvedAlbumPho
       fieldNumber(af, 'assetDate') ||
       fieldNumber(mf, 'originalCreationDate') ||
       fieldNumber(af, 'addedDate');
-    const ts = rawTs > 0 ? rawTs : Date.now();
-    const dt = new Date(ts);
+    const candidateDt = rawTs > 0 ? new Date(rawTs) : null;
+    const dt = candidateDt && !Number.isNaN(candidateDt.getTime()) ? candidateDt : new Date();
+    const ts = dt.getTime();
     const date = DISPLAY_DATE_FMT.format(dt);
     const isoDate = ISO_DATE_FMT.format(dt);
 
@@ -336,7 +351,7 @@ async function fetchCloudKitAlbumPhotos(token: string): Promise<ResolvedAlbumPho
   }
 
   resolved.sort((a, b) => b.ts - a.ts);
-  return resolved;
+  return resolved.slice(0, MAX_ALBUM_ITEMS);
 }
 
 async function postAppleJson<T>(
@@ -351,12 +366,14 @@ async function postAppleJson<T>(
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
     body: JSON.stringify(body),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(ICLOUD_FETCH_TIMEOUT_MS),
   });
 
   if (res.status === 330) {
     const redirectHost = res.headers.get('X-Apple-MMe-Host')?.trim() ?? '';
     await res.body?.cancel();
-    if (remainingRedirects > 0 && ICLOUD_HOST_RE.test(redirectHost)) {
+    if (remainingRedirects > 0 && SHAREDSTREAMS_HOST_RE.test(redirectHost)) {
       return postAppleJson<T>(redirectHost, token, endpoint, body, remainingRedirects - 1);
     }
     throw new Error(`iCloud ${endpoint} redirect rejected or limit exceeded`);
@@ -438,6 +455,14 @@ function pickBestVideoDerivative(
   return sized.length ? sized[0]!.d : candidates[0]!.d;
 }
 
+function parsePositiveDim(primary: unknown, secondary: unknown, fallback: number): number {
+  for (const val of [primary, secondary]) {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return fallback;
+}
+
 async function fetchSharedStreamsAlbumPhotos(token: string): Promise<ResolvedAlbumPhoto[]> {
   const { data: stream, host } = await postAppleJson<ICloudWebstream>(
     'p01-sharedstreams.icloud.com',
@@ -446,20 +471,27 @@ async function fetchSharedStreamsAlbumPhotos(token: string): Promise<ResolvedAlb
     { streamCtag: null },
   );
 
-  const photos = (stream.photos ?? []).filter((p) => Boolean(p.photoGuid && p.derivatives));
+  const photos = (stream.photos ?? [])
+    .filter((p) => Boolean(p.photoGuid && PHOTO_GUID_RE.test(p.photoGuid) && p.derivatives))
+    .map((photo) => {
+      const parsed = new Date(photo.dateCreated || photo.batchDateCreated || '');
+      return { photo, ts: Number.isNaN(parsed.getTime()) ? Date.now() : parsed.getTime() };
+    })
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, MAX_ALBUM_ITEMS);
   if (!photos.length) return [];
 
   const { data: assetRes } = await postAppleJson<ICloudAssetUrls>(
     host,
     token,
     'webasseturls',
-    { photoGuids: photos.map((p) => p.photoGuid) },
+    { photoGuids: photos.map((entry) => entry.photo.photoGuid) },
   );
 
   const urlMap = assetRes.items ?? {};
   const resolved: ResolvedAlbumPhoto[] = [];
 
-  for (const photo of photos) {
+  for (const { photo, ts } of photos) {
     const isVideo = isVideoPhoto(photo);
     const poster = isVideo
       ? pickVideoPosterDerivative(photo.derivatives ?? {})
@@ -476,15 +508,12 @@ async function fetchSharedStreamsAlbumPhotos(token: string): Promise<ResolvedAlb
         ? `https://${videoLoc.url_location}${videoLoc.url_path}`
         : undefined;
 
-    const rawDate = photo.dateCreated || photo.batchDateCreated || '';
-    const parsed = new Date(rawDate);
-    const ts = Number.isNaN(parsed.getTime()) ? Date.now() : parsed.getTime();
     const dt = new Date(ts);
     const date = DISPLAY_DATE_FMT.format(dt);
     const isoDate = ISO_DATE_FMT.format(dt);
 
-    const w = Number(poster.width || photo.width || 1200);
-    const h = Number(poster.height || photo.height || 1600);
+    const w = parsePositiveDim(poster.width, photo.width, 1200);
+    const h = parsePositiveDim(poster.height, photo.height, 1600);
 
     resolved.push({
       id: photo.photoGuid,
@@ -499,12 +528,16 @@ async function fetchSharedStreamsAlbumPhotos(token: string): Promise<ResolvedAlb
     });
   }
 
-  resolved.sort((a, b) => b.ts - a.ts);
   return resolved;
 }
 
-export function getEdgeCache(): Cache | null {
+export async function getEdgeCache(): Promise<Cache | null> {
   if (typeof caches === 'undefined') return null;
+  if (typeof caches.open === 'function') {
+    try {
+      return await caches.open(EDGE_CACHE_NAME);
+    } catch {}
+  }
   const cfCaches = caches as CacheStorage & { default?: Cache };
   return cfCaches.default ?? null;
 }
@@ -553,7 +586,7 @@ export async function getAlbumManifest(
   waitUntil?: (promise: Promise<unknown>) => void,
   forceRefresh = false,
 ): Promise<ResolvedAlbumPhoto[]> {
-  const cache = getEdgeCache();
+  const cache = await getEdgeCache();
   const key = cache
     ? new Request(new URL(`/_internal/lately-manifest?v=1&t=${await tokenTag(token)}`, requestUrl).toString(), {
         method: 'GET',
@@ -562,11 +595,13 @@ export async function getAlbumManifest(
 
   if (!forceRefresh && cache && key) {
     const cached = await cache.match(key);
-    if (cached) {
+    if (cached && cached.status === 200) {
       try {
         const parsed = (await cached.json()) as ResolvedAlbumPhoto[];
         if (Array.isArray(parsed)) return parsed;
       } catch {}
+    } else if (cached) {
+      await cached.body?.cancel();
     }
   }
 
