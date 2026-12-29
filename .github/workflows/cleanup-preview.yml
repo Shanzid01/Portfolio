@@ -1,14 +1,16 @@
-name: Cleanup Preview Deployments
+name: Cleanup Deployments
 
 on:
   pull_request:
     types: [closed]
+  deployment_status:
+  workflow_dispatch:
 
 permissions: {}
 
 jobs:
-  cleanup:
-    if: github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'dependabot/') && !startsWith(github.head_ref, 'renovate/')
+  cleanup-preview:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'dependabot/') && !startsWith(github.head_ref, 'renovate/')
     runs-on: ubuntu-latest
     steps:
       - name: Delete Cloudflare Pages preview deployments for branch
@@ -59,10 +61,88 @@ jobs:
 
             for (const id of toDelete) {
               const del = await fetch(`${base}/${id}?force=true`, { method: 'DELETE', headers });
+              if (del.status === 404) continue;
               if (!del.ok) throw new Error(`Failed to delete deployment ${id}: HTTP ${del.status}`);
               const body = await del.json();
               if (!body.success) throw new Error(`Failed to delete deployment ${id}: ${JSON.stringify(body.errors)}`);
               console.log(`Deleted preview deployment ${id} for branch "${branch}".`);
+            }
+          }
+
+          run().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
+  prune-production:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'deployment_status' && github.event.deployment_status.state == 'success')
+    concurrency:
+      group: prune-production
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete superseded Cloudflare Pages production deployments
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PROJECT: portfolio
+        run: |
+          node - <<'EOF'
+          const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
+          const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+          const project = process.env.CLOUDFLARE_PROJECT?.trim();
+
+          if (!token || !accountId || !project) {
+            console.error('Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID secret.');
+            process.exit(1);
+          }
+
+          const projectUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/pages/projects/${project}`;
+          const base = `${projectUrl}/deployments`;
+          const headers = { Authorization: `Bearer ${token}` };
+
+          async function run() {
+            const projRes = await fetch(projectUrl, { headers });
+            if (!projRes.ok) throw new Error(`Failed to fetch project: HTTP ${projRes.status}`);
+            const projData = await projRes.json();
+            if (!projData.success) throw new Error(`Cloudflare API error: ${JSON.stringify(projData.errors)}`);
+
+            const canonicalId = projData.result?.canonical_deployment?.id;
+            if (!canonicalId) {
+              console.log('No canonical production deployment found; skipping prune.');
+              return;
+            }
+
+            const toDelete = [];
+            for (let page = 1; page <= 10; page++) {
+              const res = await fetch(`${base}?env=production&per_page=25&page=${page}`, { headers });
+              if (!res.ok) throw new Error(`Failed to list deployments: HTTP ${res.status}`);
+              const data = await res.json();
+              if (!data.success) throw new Error(`Cloudflare API error: ${JSON.stringify(data.errors)}`);
+              const list = Array.isArray(data.result) ? data.result : [];
+              for (const dep of list) {
+                if (dep.environment !== 'production') continue;
+                if (dep.id === canonicalId) continue;
+                const status = dep.latest_stage?.status;
+                if (status === 'active' || status === 'idle') continue;
+                toDelete.push(dep.id);
+              }
+              if (list.length < 25) break;
+            }
+
+            if (!toDelete.length) {
+              console.log(`No old production deployments to prune (active: ${canonicalId}).`);
+              return;
+            }
+
+            for (const id of toDelete) {
+              const del = await fetch(`${base}/${id}?force=true`, { method: 'DELETE', headers });
+              if (del.status === 404) continue;
+              if (!del.ok) throw new Error(`Failed to delete deployment ${id}: HTTP ${del.status}`);
+              const body = await del.json();
+              if (!body.success) throw new Error(`Failed to delete deployment ${id}: ${JSON.stringify(body.errors)}`);
+              console.log(`Deleted superseded production deployment ${id}.`);
             }
           }
 
