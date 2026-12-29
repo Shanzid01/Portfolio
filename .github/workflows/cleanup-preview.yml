@@ -3,7 +3,8 @@ name: Cleanup Deployments
 on:
   pull_request:
     types: [closed]
-  deployment_status:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}
@@ -76,10 +77,10 @@ jobs:
           EOF
 
   prune-production:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'deployment_status' && github.event.deployment_status.state == 'success')
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     concurrency:
       group: prune-production
-      cancel-in-progress: false
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
       - name: Delete superseded Cloudflare Pages production deployments
@@ -87,11 +88,13 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_PROJECT: portfolio
+          EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
         run: |
           node - <<'EOF'
           const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
           const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
           const project = process.env.CLOUDFLARE_PROJECT?.trim();
+          const expectedSha = process.env.EXPECTED_SHA?.trim() || '';
 
           if (!token || !accountId || !project) {
             console.error('Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID secret.');
@@ -102,13 +105,28 @@ jobs:
           const base = `${projectUrl}/deployments`;
           const headers = { Authorization: `Bearer ${token}` };
 
-          async function run() {
-            const projRes = await fetch(projectUrl, { headers });
-            if (!projRes.ok) throw new Error(`Failed to fetch project: HTTP ${projRes.status}`);
-            const projData = await projRes.json();
-            if (!projData.success) throw new Error(`Cloudflare API error: ${JSON.stringify(projData.errors)}`);
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-            const canonicalId = projData.result?.canonical_deployment?.id;
+          async function fetchCanonical() {
+            const res = await fetch(projectUrl, { headers });
+            if (!res.ok) throw new Error(`Failed to fetch project: HTTP ${res.status}`);
+            const data = await res.json();
+            if (!data.success) throw new Error(`Cloudflare API error: ${JSON.stringify(data.errors)}`);
+            return data.result?.canonical_deployment ?? null;
+          }
+
+          async function run() {
+            let canonical = await fetchCanonical();
+            if (expectedSha) {
+              for (let attempt = 0; attempt < 24; attempt++) {
+                const liveSha = canonical?.deployment_trigger?.metadata?.commit_hash || '';
+                if (liveSha === expectedSha) break;
+                await sleep(10_000);
+                canonical = await fetchCanonical();
+              }
+            }
+
+            const canonicalId = canonical?.id;
             if (!canonicalId) {
               console.log('No canonical production deployment found; skipping prune.');
               return;
