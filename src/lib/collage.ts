@@ -24,17 +24,9 @@ export interface CollageColumn {
   items: LatelyItem[];
 }
 
-const COLUMN_WIDTH_RATIOS: Record<CollageColumnKind, number> = {
-  'col-tall': 0.5625,
-  'col-hero': 0.72,
-  'col-pair-a': 0.4,
-  'col-pair-b': 0.4,
-  'col-land-top': 0.76,
-  'col-land-bot': 0.76,
-};
-
-const COLUMN_GAP_RATIO = 0.01;
 const PATTERN = ['tall', 'land', 'hero', 'pair', 'tall', 'land', 'hero', 'tall', 'pair', 'land', 'tall', 'hero'] as const;
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-\d{2}$/;
 
 export function packCollageColumns(items: readonly LatelyItem[]): CollageColumn[] {
   const landscapes: LatelyItem[] = [];
@@ -82,27 +74,45 @@ export function packCollageColumns(items: readonly LatelyItem[]): CollageColumn[
   return cols;
 }
 
-export function wrapTrackPos(pos: number, stride: number, minOffset = 0): number {
-  if (stride <= 0) return minOffset;
-  const shifted = pos - minOffset;
-  return (((shifted % stride) + stride) % stride) + minOffset;
+function parseYearMonth(item: LatelyItem): { year: number; month: number } | null {
+  const isoMatch = ISO_DATE_RE.exec(item.isoDate || '');
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]) - 1;
+    if (year >= 1970 && month >= 0 && month <= 11) return { year, month };
+  }
+  if (Number.isFinite(item.ts) && item.ts > 0) {
+    const dt = new Date(item.ts);
+    if (!Number.isNaN(dt.getTime())) {
+      return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() };
+    }
+  }
+  return null;
 }
 
-export function computeCloneColumnCount(
-  columns: readonly CollageColumn[],
-  targetWidthPx: number,
-  collageHeightPx: number,
-  fromEnd = false,
-): number {
-  if (!columns.length || collageHeightPx <= 0 || targetWidthPx <= 0) return 0;
-  let covered = 0, count = 0;
-  const maxCols = Math.max(columns.length * 2, 24);
-  while (covered < targetWidthPx && count < maxCols) {
-    const idx = fromEnd
-      ? ((columns.length - 1 - (count % columns.length)) + columns.length) % columns.length
-      : count % columns.length;
-    covered += (COLUMN_WIDTH_RATIOS[columns[idx]!.kind] + COLUMN_GAP_RATIO) * collageHeightPx;
-    count++;
+export function formatLatelyColophon(items: readonly LatelyItem[]): string {
+  const count = items.length;
+  if (!count) return '';
+  const label = count === 1 ? '1 photo' : `${count} photos`;
+
+  let minYM: { year: number; month: number } | null = null;
+  let maxYM: { year: number; month: number } | null = null;
+  for (const item of items) {
+    const ym = parseYearMonth(item);
+    if (!ym) continue;
+    const key = ym.year * 12 + ym.month;
+    if (!minYM || key < minYM.year * 12 + minYM.month) minYM = ym;
+    if (!maxYM || key > maxYM.year * 12 + maxYM.month) maxYM = ym;
   }
-  return count;
+
+  if (!minYM || !maxYM) return label;
+  const startMon = MONTH_NAMES[minYM.month]!;
+  const endMon = MONTH_NAMES[maxYM.month]!;
+  if (minYM.year === maxYM.year && minYM.month === maxYM.month) {
+    return `${label} \u00b7 ${endMon} ${maxYM.year}`;
+  }
+  if (minYM.year === maxYM.year) {
+    return `${label} \u00b7 ${startMon}\u2013${endMon} ${maxYM.year}`;
+  }
+  return `${label} \u00b7 ${startMon} ${minYM.year}\u2013${endMon} ${maxYM.year}`;
 }

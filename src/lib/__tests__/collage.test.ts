@@ -1,21 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
-  computeCloneColumnCount,
+  formatLatelyColophon,
   packCollageColumns,
-  wrapTrackPos,
-  type CollageColumn,
   type LatelyItem,
 } from '../collage';
 
-function makeItem(id: string, w: number, h: number): LatelyItem {
+function makeItem(id: string, w: number, h: number, isoDate = '2026-10-01', ts = 1790812800000): LatelyItem {
   return {
     id,
     src: `/media/lately/${id}.webp`,
     w,
     h,
-    isoDate: '2026-10-01',
+    isoDate,
     date: 'Oct 1, 2026',
-    ts: 1790812800000,
+    ts,
     alt: `Sample ${id}`,
   };
 }
@@ -88,49 +86,25 @@ describe('packCollageColumns', () => {
   });
 });
 
-describe('wrapTrackPos', () => {
-  it('preserves modular congruence and exact boundaries inside [minOffset, minOffset + stride)', () => {
-    const stride = 2400;
-    const minOffset = -395;
-    const cases: Array<[number, number]> = [
-      [-5200, 2000],
-      [-396, 2004],
-      [-395, -395],
-      [0, 0],
-      [2004, 2004],
-      [2005, -395],
-      [4405, -395],
-      [7500, 300],
-    ];
-
-    for (const [input, expected] of cases) {
-      const wrapped = wrapTrackPos(input, stride, minOffset);
-      expect(wrapped).toBe(expected);
-      expect(Math.abs((wrapped - input) % stride)).toBe(0);
-    }
-  });
-
-  it('returns minOffset when stride is zero or negative', () => {
-    expect(wrapTrackPos(420, 0, -100)).toBe(-100);
-    expect(wrapTrackPos(420, -50, 0)).toBe(0);
-  });
-});
-
-describe('computeCloneColumnCount', () => {
-  it('distinguishes forward vs reverse (fromEnd) widths across unequal columns and handles guard boundaries', () => {
-    const cols: CollageColumn[] = [
-      { kind: 'col-pair-a', items: [makeItem('a', 1000, 1200), makeItem('b', 1000, 1200)] },
-      { kind: 'col-tall', items: [makeItem('c', 1000, 1800)] },
-      { kind: 'col-land-top', wide: makeItem('d', 1800, 1000), items: [makeItem('e', 1000, 1200), makeItem('f', 1000, 1200)] },
-    ];
-
-    expect(computeCloneColumnCount(cols, 400, 600, false)).toBe(2);
-    expect(computeCloneColumnCount(cols, 400, 600, true)).toBe(1);
-    expect(computeCloneColumnCount(cols, 1450, 600, false)).toBe(5);
-    expect(computeCloneColumnCount(cols, 1450, 600, true)).toBe(4);
-    expect(computeCloneColumnCount([], 1800, 600, false)).toBe(0);
-    expect(computeCloneColumnCount(cols, 0, 600, false)).toBe(0);
-    expect(computeCloneColumnCount(cols, 1800, 0, false)).toBe(0);
-    expect(computeCloneColumnCount(cols, 999999, 600, false)).toBe(24);
+describe('formatLatelyColophon', () => {
+  it('formats empty, single-month, same-year, cross-year, and missing-date albums cleanly', () => {
+    expect(formatLatelyColophon([])).toBe('');
+    expect(formatLatelyColophon([makeItem('a', 1000, 1000, '2026-12-19')])).toBe('1 photo \u00b7 Dec 2026');
+    expect(
+      formatLatelyColophon([
+        makeItem('a', 1000, 1000, '2026-12-19'),
+        makeItem('b', 1000, 1000, '2026-07-09'),
+        makeItem('c', 1000, 1000, '2026-10-03'),
+      ]),
+    ).toBe('3 photos \u00b7 Jul\u2013Dec 2026');
+    expect(
+      formatLatelyColophon([
+        makeItem('a', 1000, 1000, '2026-12-19'),
+        makeItem('b', 1000, 1000, '2025-11-04'),
+      ]),
+    ).toBe('2 photos \u00b7 Nov 2025\u2013Dec 2026');
+    expect(formatLatelyColophon([makeItem('a', 1000, 1000, '', 0), makeItem('b', 1000, 1000, 'bad', NaN)])).toBe(
+      '2 photos',
+    );
   });
 });
