@@ -335,7 +335,7 @@ function makeVariableTrackBox(
 }
 
 describe('stripMp4Metadata', () => {
-  it('rewrites udta/meta/uuid/meco and non-AV tracks + interleaved variable/co64 mdat samples into zeroed free boxes while keeping vide/soun structure intact', () => {
+  it('rewrites udta/meta/uuid/meco, audio (soun), and metadata tracks + interleaved variable/co64 mdat samples into zeroed free boxes while keeping vide intact', () => {
     const ftyp = mp4Box('ftyp', [...asciiBytes('qt  '), 0, 0, 0, 0, ...asciiBytes('qt  ')]);
     const mvhd = mp4Box('mvhd', new Array(24).fill(0));
     const udta = mp4Box('udta', asciiBytes('©xyz+43.6700-079.3538/'));
@@ -344,7 +344,7 @@ describe('stripMp4Metadata', () => {
     const nestedMeco = mp4Box('meco', asciiBytes('NESTED_MECO_SECRET'));
 
     const vidSample = asciiBytes('H264_KEEP_FRAME!');
-    const audSample = asciiBytes('AAC_KEEP_AUDIO!');
+    const audSample = asciiBytes('AAC_STRIP_AUDIO!');
     const meta1 = asciiBytes('GPS_1!');
     const meta2 = asciiBytes('GPS_TWO!!');
     const meta3 = asciiBytes('GPS_3!');
@@ -383,15 +383,38 @@ describe('stripMp4Metadata', () => {
     expect(stripped.subarray(topBoxes[2]!.start + topBoxes[2]!.headerSize, topBoxes[2]!.end).every((b) => b === 0)).toBe(true);
     expect(stripped.subarray(topBoxes[3]!.start + topBoxes[3]!.headerSize, topBoxes[3]!.end).every((b) => b === 0)).toBe(true);
 
+    const oMeta1 = mdatPayloadOffset + vidSample.length;
+    const oMeta2 = oMeta1 + meta1.length;
+    const oAud = oMeta2 + meta2.length;
+    const oMeta3 = oAud + audSample.length;
+    expect(stripped.subarray(oMeta1, oMeta1 + meta1.length + meta2.length).every((b) => b === 0)).toBe(true);
+    expect(stripped.subarray(oAud, oAud + audSample.length).every((b) => b === 0)).toBe(true);
+    expect(stripped.subarray(oMeta3, oMeta3 + meta3.length).every((b) => b === 0)).toBe(true);
+
     const decoded = new TextDecoder('latin1').decode(stripped);
     expect(decoded).toContain('H264_KEEP_FRAME!');
-    expect(decoded).toContain('AAC_KEEP_AUDIO!');
-    for (const secret of ['43.6700', 'APPLE_DEVICE_SERIAL', 'CUSTOM_UUID_SECRET', 'NESTED_MECO_SECRET', 'GPS_1!', 'GPS_TWO!!', 'GPS_3!']) {
+    for (const secret of ['AAC_STRIP_AUDIO!', 'soun', '43.6700', 'APPLE_DEVICE_SERIAL', 'CUSTOM_UUID_SECRET', 'NESTED_MECO_SECRET', 'GPS_1!', 'GPS_TWO!!', 'GPS_3!']) {
       expect(decoded).not.toContain(secret);
     }
+
+    const buildUniformMeta = (mdatBase: number) => {
+      const hdlr = mp4Box('hdlr', [0, 0, 0, 0, 0, 0, 0, 0, ...asciiBytes('meta'), 0, 0, 0, 0]);
+      const stsz = mp4Box('stsz', [0, 0, 0, 0, ...u32be(4), ...u32be(2)]);
+      const stco = mp4Box('stco', [0, 0, 0, 0, ...u32be(1), ...u32be(mdatBase)]);
+      const stsc = mp4Box('stsc', [0, 0, 0, 0, ...u32be(1), ...u32be(1), ...u32be(2), ...u32be(1)]);
+      const metaTrak = mp4Box('trak', mp4Box('mdia', [...hdlr, ...mp4Box('minf', mp4Box('stbl', [...stsz, ...stco, ...stsc]))]));
+      const moov = mp4Box('moov', [...mvhd, ...metaTrak]);
+      const mdat = mp4Box('mdat', [...asciiBytes('UNIFDATA'), ...vidSample]);
+      return { moov, full: new Uint8Array([...ftyp, ...moov, ...mdat]) };
+    };
+    const uOffset = ftyp.length + buildUniformMeta(0).moov.length + 8;
+    const uStripped = stripMp4Metadata(buildUniformMeta(uOffset).full)!;
+    expect(uStripped).not.toBeNull();
+    expect(uStripped.subarray(uOffset, uOffset + 8).every((b) => b === 0)).toBe(true);
+    expect(new TextDecoder('latin1').decode(uStripped)).toContain('H264_KEEP_FRAME!');
   });
 
-  it('fails closed (null) on non-MP4, missing moov, truncated boxes, corrupt trak, stz2 tracks, and inflated stsz sampleCount', () => {
+  it('fails closed (null) on invalid containers, fragmented moof/mvex, PCM uniform soun, bad/missing stsc, out-of-mdat samples, and incomplete chunks', () => {
     const ftyp = mp4Box('ftyp', asciiBytes('mp42isom'));
     expect(stripMp4Metadata(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]))).toBeNull();
     expect(stripMp4Metadata(new Uint8Array(ftyp))).toBeNull();
@@ -409,6 +432,43 @@ describe('stripMp4Metadata', () => {
     const dosStco = mp4Box('stco', [0, 0, 0, 0, ...u32be(1), ...u32be(0)]);
     const dosTrak = mp4Box('trak', mp4Box('mdia', [...stz2Hdlr, ...mp4Box('minf', mp4Box('stbl', [...dosStsz, ...dosStco]))]));
     expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', dosTrak)]))).toBeNull();
+
+    const mdat = mp4Box('mdat', asciiBytes('0123456789abcdef'));
+    const moof = mp4Box('moof', new Array(16).fill(0));
+    expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', mp4Box('mvhd', new Array(24).fill(0))), ...moof, ...mdat]))).toBeNull();
+    expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', [...mp4Box('mvhd', new Array(24).fill(0)), ...mp4Box('mvex', new Array(16).fill(0))]), ...mdat]))).toBeNull();
+
+    const outOfMdatTrak = makeVariableTrackBox('soun', [4], [8], [[1, 1]]);
+    expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', outOfMdatTrak), ...mdat]))).toBeNull();
+
+    const probeIncomplete = makeVariableTrackBox('soun', [0], [4, 4], [[1, 1]]);
+    const mdatStart = ftyp.length + mp4Box('moov', probeIncomplete).length + 8;
+    const incompleteTrak = makeVariableTrackBox('soun', [mdatStart], [4, 4], [[1, 1]]);
+    expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', incompleteTrak), ...mdat]))).toBeNull();
+
+    const sounHdlr = mp4Box('hdlr', [0, 0, 0, 0, 0, 0, 0, 0, ...asciiBytes('soun'), 0, 0, 0, 0]);
+    const pcmStsz = mp4Box('stsz', [0, 0, 0, 0, ...u32be(1), ...u32be(4)]);
+    const pcmStco = mp4Box('stco', [0, 0, 0, 0, ...u32be(1), ...u32be(mdatStart)]);
+    const pcmStsc = mp4Box('stsc', [0, 0, 0, 0, ...u32be(1), ...u32be(1), ...u32be(4), ...u32be(1)]);
+    const pcmTrak = mp4Box('trak', mp4Box('mdia', [...sounHdlr, ...mp4Box('minf', mp4Box('stbl', [...pcmStsz, ...pcmStco, ...pcmStsc]))]));
+    expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', pcmTrak), ...mdat]))).toBeNull();
+
+    const missingStscStsz = mp4Box('stsz', [0, 0, 0, 0, ...u32be(0), ...u32be(1), ...u32be(4)]);
+    const buildMissingStsc = (off: number) =>
+      mp4Box('trak', mp4Box('mdia', [...sounHdlr, ...mp4Box('minf', mp4Box('stbl', [...missingStscStsz, ...mp4Box('stco', [0, 0, 0, 0, ...u32be(1), ...u32be(off)])]))]));
+    const missingOff = ftyp.length + mp4Box('moov', buildMissingStsc(0)).length + 8;
+    expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', buildMissingStsc(missingOff)), ...mdat]))).toBeNull();
+
+    for (const badRuns of [[], [[2, 1]], [[1, 0], [2, 2]], [[1, 1], [1, 1]]] as Array<Array<[number, number]>>) {
+      const probe = makeVariableTrackBox('soun', [0, 0], [4, 4], badRuns);
+      const off = ftyp.length + mp4Box('moov', probe).length + 8;
+      const badTrak = makeVariableTrackBox('soun', [off, off + 4], [4, 4], badRuns);
+      expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', badTrak), ...mdat]))).toBeNull();
+    }
+
+    const overflowStsz = mp4Box('stsz', [0, 0, 0, 0, ...u32be(0x7fffffff), ...u32be(4)]);
+    const overflowTrak = mp4Box('trak', mp4Box('mdia', [...stz2Hdlr, ...mp4Box('minf', mp4Box('stbl', [...overflowStsz, ...pcmStco, ...pcmStsc]))]));
+    expect(stripMp4Metadata(new Uint8Array([...ftyp, ...mp4Box('moov', overflowTrak), ...mdat]))).toBeNull();
   });
 });
 

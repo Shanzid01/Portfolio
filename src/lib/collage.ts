@@ -16,7 +16,9 @@ export type CollageColumnKind =
   | 'col-pair-a'
   | 'col-pair-b'
   | 'col-land-top'
-  | 'col-land-bot';
+  | 'col-land-bot'
+  | 'col-land-stack'
+  | 'col-land-solo';
 
 export interface CollageColumn {
   kind: CollageColumnKind;
@@ -24,85 +26,148 @@ export interface CollageColumn {
   items: LatelyItem[];
 }
 
-const COLUMN_WIDTH_RATIOS: Record<CollageColumnKind, number> = {
-  'col-tall': 0.5625,
-  'col-hero': 0.72,
-  'col-pair-a': 0.4,
-  'col-pair-b': 0.4,
-  'col-land-top': 0.76,
-  'col-land-bot': 0.76,
-};
+type Orientation = 'land' | 'tall' | 'port';
 
-const COLUMN_GAP_RATIO = 0.01;
-const PATTERN = ['tall', 'land', 'hero', 'pair', 'tall', 'land', 'hero', 'tall', 'pair', 'land', 'tall', 'hero'] as const;
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-\d{2}$/;
+
+function classifyItem(item: LatelyItem): Orientation {
+  const hasDims = Number.isFinite(item.w) && item.w > 0 && Number.isFinite(item.h) && item.h > 0;
+  const ratio = hasDims ? item.w / item.h : 0.75;
+  if (ratio >= 1.1) return 'land';
+  if (ratio < 0.65 && hasDims && item.w >= 600) return 'tall';
+  return 'port';
+}
 
 export function packCollageColumns(items: readonly LatelyItem[]): CollageColumn[] {
-  const landscapes: LatelyItem[] = [];
-  const talls: LatelyItem[] = [];
-  const portraits: LatelyItem[] = [];
-
-  for (const item of items) {
-    const ratio = (item.w || 3) / (item.h || 4);
-    if (ratio >= 1.1) landscapes.push(item);
-    else if (ratio < 0.65 && (item.w || 0) >= 600) talls.push(item);
-    else portraits.push(item);
-  }
+  if (!items.length) return [];
+  const ordered = [...items].sort((a, b) => {
+    const ta = Number.isFinite(a.ts) ? a.ts : 0;
+    const tb = Number.isFinite(b.ts) ? b.ts : 0;
+    return tb - ta;
+  });
+  const kinds = ordered.map(classifyItem);
 
   const cols: CollageColumn[] = [];
   let flipLand = false;
   let flipPair = false;
-  const takeHeroPortrait = () => {
-    const idx = portraits.findIndex((p) => (p.w || 0) >= 1000);
-    return (idx >= 0 ? portraits.splice(idx, 1)[0] : portraits.shift())!;
-  };
-  const pushLand = () => {
+  let lastKind: CollageColumnKind | null = null;
+  let i = 0;
+
+  const pushLandMosaic = (wide: LatelyItem, p1: LatelyItem, p2: LatelyItem) => {
     const kind: CollageColumnKind = flipLand ? 'col-land-bot' : 'col-land-top';
     flipLand = !flipLand;
-    cols.push({ kind, wide: landscapes.shift()!, items: [portraits.shift()!, portraits.shift()!] });
+    cols.push({ kind, wide, items: [p1, p2] });
+    lastKind = kind;
   };
-  const pushPair = () => {
+  const pushPair = (p1: LatelyItem, p2: LatelyItem) => {
     const kind: CollageColumnKind = flipPair ? 'col-pair-b' : 'col-pair-a';
     flipPair = !flipPair;
-    cols.push({ kind, items: [portraits.shift()!, portraits.shift()!] });
+    cols.push({ kind, items: [p1, p2] });
+    lastKind = kind;
   };
 
-  let step = 0;
-  while (landscapes.length || talls.length || portraits.length) {
-    const want = PATTERN[step++ % PATTERN.length];
-    if (want === 'tall' && talls.length) cols.push({ kind: 'col-tall', items: [talls.shift()!] });
-    else if (want === 'land' && landscapes.length && portraits.length >= 2) pushLand();
-    else if (want === 'hero' && portraits.length) cols.push({ kind: 'col-hero', items: [takeHeroPortrait()] });
-    else if (want === 'pair' && portraits.length >= 2) pushPair();
-    else if (landscapes.length && portraits.length >= 2) pushLand();
-    else if (talls.length) cols.push({ kind: 'col-tall', items: [talls.shift()!] });
-    else if (portraits.length >= 2) pushPair();
-    else if (portraits.length === 1) cols.push({ kind: 'col-hero', items: [portraits.shift()!] });
-    else if (landscapes.length) cols.push({ kind: 'col-hero', items: [landscapes.shift()!] });
+  while (i < ordered.length) {
+    const k0 = kinds[i]!;
+    const k1 = kinds[i + 1];
+    const k2 = kinds[i + 2];
+
+    if (k0 === 'tall') {
+      cols.push({ kind: 'col-tall', items: [ordered[i]!] });
+      lastKind = 'col-tall';
+      i += 1;
+      continue;
+    }
+
+    if (k0 === 'land' && k1 === 'port' && k2 === 'port') {
+      pushLandMosaic(ordered[i]!, ordered[i + 1]!, ordered[i + 2]!);
+      i += 3;
+      continue;
+    }
+    if (k0 === 'port' && k1 === 'land' && k2 === 'port') {
+      pushLandMosaic(ordered[i + 1]!, ordered[i]!, ordered[i + 2]!);
+      i += 3;
+      continue;
+    }
+    if (k0 === 'port' && k1 === 'port' && k2 === 'land') {
+      pushLandMosaic(ordered[i + 2]!, ordered[i]!, ordered[i + 1]!);
+      i += 3;
+      continue;
+    }
+
+    if (k0 === 'land') {
+      if (k1 === 'land') {
+        cols.push({ kind: 'col-land-stack', items: [ordered[i]!, ordered[i + 1]!] });
+        lastKind = 'col-land-stack';
+        i += 2;
+      } else {
+        cols.push({ kind: 'col-land-solo', items: [ordered[i]!] });
+        lastKind = 'col-land-solo';
+        i += 1;
+      }
+      continue;
+    }
+
+    const canSoloHero = (ordered[i]!.w || 0) >= 1000 && lastKind !== 'col-hero';
+    if (k1 === 'port') {
+      if (canSoloHero && k2 === 'port') {
+        cols.push({ kind: 'col-hero', items: [ordered[i]!] });
+        lastKind = 'col-hero';
+        i += 1;
+      } else {
+        pushPair(ordered[i]!, ordered[i + 1]!);
+        i += 2;
+      }
+      continue;
+    }
+
+    cols.push({ kind: 'col-hero', items: [ordered[i]!] });
+    lastKind = 'col-hero';
+    i += 1;
   }
+
   return cols;
 }
 
-export function wrapTrackPos(pos: number, stride: number, minOffset = 0): number {
-  if (stride <= 0) return minOffset;
-  const shifted = pos - minOffset;
-  return (((shifted % stride) + stride) % stride) + minOffset;
+function parseYearMonth(item: LatelyItem): { year: number; month: number } | null {
+  const isoMatch = ISO_DATE_RE.exec(item.isoDate || '');
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]) - 1;
+    if (year >= 1970 && month >= 0 && month <= 11) return { year, month };
+  }
+  if (Number.isFinite(item.ts) && item.ts > 0) {
+    const dt = new Date(item.ts);
+    if (!Number.isNaN(dt.getTime())) {
+      return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() };
+    }
+  }
+  return null;
 }
 
-export function computeCloneColumnCount(
-  columns: readonly CollageColumn[],
-  targetWidthPx: number,
-  collageHeightPx: number,
-  fromEnd = false,
-): number {
-  if (!columns.length || collageHeightPx <= 0 || targetWidthPx <= 0) return 0;
-  let covered = 0, count = 0;
-  const maxCols = Math.max(columns.length * 2, 24);
-  while (covered < targetWidthPx && count < maxCols) {
-    const idx = fromEnd
-      ? ((columns.length - 1 - (count % columns.length)) + columns.length) % columns.length
-      : count % columns.length;
-    covered += (COLUMN_WIDTH_RATIOS[columns[idx]!.kind] + COLUMN_GAP_RATIO) * collageHeightPx;
-    count++;
+export function formatLatelyColophon(items: readonly LatelyItem[]): string {
+  const count = items.length;
+  if (!count) return '';
+  const label = count === 1 ? '1 moment' : `${count} moments`;
+
+  let minYM: { year: number; month: number } | null = null;
+  let maxYM: { year: number; month: number } | null = null;
+  for (const item of items) {
+    const ym = parseYearMonth(item);
+    if (!ym) continue;
+    const key = ym.year * 12 + ym.month;
+    if (!minYM || key < minYM.year * 12 + minYM.month) minYM = ym;
+    if (!maxYM || key > maxYM.year * 12 + maxYM.month) maxYM = ym;
   }
-  return count;
+
+  if (!minYM || !maxYM) return label;
+  const startMon = MONTH_NAMES[minYM.month]!;
+  const endMon = MONTH_NAMES[maxYM.month]!;
+  if (minYM.year === maxYM.year && minYM.month === maxYM.month) {
+    return `${label} \u00b7 ${endMon} ${maxYM.year}`;
+  }
+  if (minYM.year === maxYM.year) {
+    return `${label} \u00b7 ${startMon}\u2013${endMon} ${maxYM.year}`;
+  }
+  return `${label} \u00b7 ${startMon} ${minYM.year}\u2013${endMon} ${maxYM.year}`;
 }

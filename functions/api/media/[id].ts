@@ -213,7 +213,7 @@ export const onRequestGet: PagesFunction<ICloudEnv> = async ({ request, params, 
 
   const cache = getEdgeCache();
   const cacheKey = new Request(
-    new URL(`/_internal/lately-media?v=1&id=${encodeURIComponent(photoGuid)}&kind=${kind}`, request.url).toString(),
+    new URL(`/_internal/lately-media?v=2&id=${encodeURIComponent(photoGuid)}&kind=${kind}`, request.url).toString(),
     { method: 'GET' },
   );
   const cached = cache ? await cache.match(cacheKey) : undefined;
