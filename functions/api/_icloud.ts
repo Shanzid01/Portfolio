@@ -88,8 +88,12 @@ const MAX_PARTITION_REDIRECTS = 2;
 const MAX_VIDEO_DERIVATIVE_BYTES = 20 * 1024 * 1024;
 const MAX_ALBUM_ITEMS = 50;
 const ICLOUD_FETCH_TIMEOUT_MS = 8_000;
-const MANIFEST_CACHE_TTL_SEC = 60;
+const MANIFEST_STALE_AFTER_MS = 60_000;
+const MANIFEST_EDGE_TTL_SEC = 86_400;
+const MANIFEST_EMPTY_TTL_SEC = 60;
+const MANIFEST_REFRESH_LOCK_MS = 30_000;
 const EDGE_CACHE_NAME = 'lately-internal-v1';
+const refreshStartedAt = new Map<string, number>();
 const CLOUDKIT_ROOT_HOST = 'ckdatabasews.icloud.com';
 const CLOUDKIT_DB_PATH = '/database/1/com.apple.photos.cloud/production';
 
@@ -552,6 +556,7 @@ export function buildClientHeaders(source: Headers, cacheControl: string): Heade
   headers.set('Cache-Control', cacheControl);
   headers.delete('Age');
   headers.delete('CF-Cache-Status');
+  headers.delete('X-Lately-Fetched-At');
   return headers;
 }
 
@@ -580,15 +585,34 @@ export async function fetchICloudAlbumPhotos(rawToken: string): Promise<Resolved
     : fetchSharedStreamsAlbumPhotos(source.token);
 }
 
+async function storeManifest(
+  cache: Cache | null,
+  key: Request | null,
+  items: readonly ResolvedAlbumPhoto[],
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<void> {
+  if (!cache || !key) return;
+  const ttlSec = items.length ? MANIFEST_EDGE_TTL_SEC : MANIFEST_EMPTY_TTL_SEC;
+  await putEdgeCache(
+    cache,
+    key,
+    Response.json(items, { headers: { 'X-Lately-Fetched-At': String(Date.now()) } }),
+    ttlSec,
+    waitUntil,
+  );
+}
+
 export async function getAlbumManifest(
   token: string,
   requestUrl: string,
   waitUntil?: (promise: Promise<unknown>) => void,
   forceRefresh = false,
+  revalidate = false,
 ): Promise<ResolvedAlbumPhoto[]> {
   const cache = await getEdgeCache();
+  const tag = cache ? await tokenTag(token) : '';
   const key = cache
-    ? new Request(new URL(`/_internal/lately-manifest?v=1&t=${await tokenTag(token)}`, requestUrl).toString(), {
+    ? new Request(new URL(`/_internal/lately-manifest?v=2&t=${tag}`, requestUrl).toString(), {
         method: 'GET',
       })
     : null;
@@ -596,9 +620,31 @@ export async function getAlbumManifest(
   if (!forceRefresh && cache && key) {
     const cached = await cache.match(key);
     if (cached && cached.status === 200) {
+      const fetchedAt = Number(cached.headers.get('X-Lately-Fetched-At') || 0);
       try {
         const parsed = (await cached.json()) as ResolvedAlbumPhoto[];
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          const now = Date.now();
+          const isStale = !Number.isFinite(fetchedAt) || now - fetchedAt >= MANIFEST_STALE_AFTER_MS;
+          const activeSince = refreshStartedAt.get(tag) ?? 0;
+          if (
+            revalidate &&
+            isStale &&
+            typeof waitUntil === 'function' &&
+            now - activeSince >= MANIFEST_REFRESH_LOCK_MS
+          ) {
+            refreshStartedAt.set(tag, now);
+            waitUntil(
+              fetchICloudAlbumPhotos(token)
+                .then((fresh) => storeManifest(cache, key, fresh))
+                .catch((err) => console.error('[lately-manifest] background refresh failed:', err))
+                .finally(() => {
+                  if (refreshStartedAt.get(tag) === now) refreshStartedAt.delete(tag);
+                }),
+            );
+          }
+          return parsed;
+        }
       } catch {}
     } else if (cached) {
       await cached.body?.cancel();
@@ -606,9 +652,7 @@ export async function getAlbumManifest(
   }
 
   const items = await fetchICloudAlbumPhotos(token);
-  if (cache && key && items.length) {
-    await putEdgeCache(cache, key, Response.json(items), MANIFEST_CACHE_TTL_SEC, waitUntil);
-  }
+  await storeManifest(cache, key, items, waitUntil);
   return items;
 }
 
@@ -620,7 +664,7 @@ export async function resolveICloudMediaUrl(
   waitUntil?: (promise: Promise<unknown>) => void,
   forceRefresh = false,
 ): Promise<string | null> {
-  const items = await getAlbumManifest(token, requestUrl, waitUntil, forceRefresh);
+  const items = await getAlbumManifest(token, requestUrl, waitUntil, forceRefresh, false);
   const item = items.find((p) => p.id === photoGuid);
   if (!item) return null;
   return kind === 'video' ? (item.videoUrl ?? null) : item.imageUrl;
