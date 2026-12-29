@@ -9,41 +9,54 @@ import {
   stripPngMetadata,
 } from '../_exif';
 import {
+  PHOTO_GUID_RE,
   buildClientHeaders,
   getEdgeCache,
   putEdgeCache,
   resolveICloudMediaUrl,
+  tokenTag,
   type ICloudEnv,
   type MediaKind,
 } from '../_icloud';
 
-const PHOTO_GUID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 2;
+const UPSTREAM_FETCH_TIMEOUT_MS = 15_000;
 const MEDIA_EDGE_TTL_SEC = 604800;
 const MEDIA_CLIENT_CACHE = 'private, max-age=3600';
 
-async function fetchValidatedUpstream(initialUrl: string): Promise<Response | null> {
+type UpstreamResult =
+  | { ok: true; res: Response }
+  | { ok: false; status: 403 | 502; message: string };
+
+async function fetchValidatedUpstream(initialUrl: string, signal: AbortSignal): Promise<UpstreamResult> {
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-    if (!isAllowedMediaUrl(currentUrl)) return null;
-    const res = await fetch(currentUrl, { redirect: 'manual' });
+    if (!isAllowedMediaUrl(currentUrl)) {
+      return { ok: false, status: 403, message: 'Forbidden upstream target' };
+    }
+    const res = await fetch(currentUrl, { redirect: 'manual', signal });
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('Location');
       await res.body?.cancel();
-      if (!location) return null;
-      currentUrl = new URL(location, currentUrl).toString();
+      if (!location) return { ok: false, status: 502, message: 'Upstream redirect missing location' };
+      try {
+        currentUrl = new URL(location, currentUrl).toString();
+      } catch {
+        return { ok: false, status: 502, message: 'Upstream redirect invalid location' };
+      }
       continue;
     }
-    return res;
+    return { ok: true, res };
   }
-  return null;
+  return { ok: false, status: 502, message: 'Upstream redirect limit exceeded' };
 }
 
 async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8Array | null> {
-  const declaredLen = Number(res.headers.get('Content-Length') || 0);
-  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+  const rawDeclared = res.headers.get('Content-Length');
+  const declaredLen = rawDeclared !== null && /^\d+$/.test(rawDeclared.trim()) ? Number(rawDeclared.trim()) : 0;
+  if (declaredLen > maxBytes) {
     await res.body?.cancel();
     return null;
   }
@@ -53,27 +66,40 @@ async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8A
   }
 
   const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
+  let direct: Uint8Array | null = declaredLen > 0 ? new Uint8Array(declaredLen) : null;
+  let chunks: Uint8Array[] | null = direct ? null : [];
   let total = 0;
+
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
+      if (!value || value.byteLength === 0) continue;
+      const nextTotal = total + value.byteLength;
+      if (nextTotal > maxBytes) {
         await reader.cancel();
         return null;
       }
-      chunks.push(value);
+      if (direct) {
+        if (nextTotal <= direct.byteLength) {
+          direct.set(value, total);
+        } else {
+          chunks = [direct.subarray(0, total), value];
+          direct = null;
+        }
+      } else {
+        chunks!.push(value);
+      }
+      total = nextTotal;
     }
   } finally {
     reader.releaseLock();
   }
 
+  if (direct) return total === direct.byteLength ? direct : direct.subarray(0, total);
   const out = new Uint8Array(total);
   let offset = 0;
-  for (const chunk of chunks) {
+  for (const chunk of chunks!) {
     out.set(chunk, offset);
     offset += chunk.byteLength;
   }
@@ -131,10 +157,118 @@ function sliceBufferRange(
   });
 }
 
+function createSlicedRangeBody(
+  body: ReadableStream<Uint8Array>,
+  start: number,
+  end: number,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): ReadableStream<Uint8Array> {
+  const rangeLength = end - start + 1;
+  const FixedStreamCtor = (
+    globalThis as typeof globalThis & {
+      FixedLengthStream?: new (expectedLength: number) => TransformStream<Uint8Array, Uint8Array>;
+    }
+  ).FixedLengthStream;
+
+  if (typeof FixedStreamCtor === 'function') {
+    const fixed = new FixedStreamCtor(rangeLength);
+    const writer = fixed.writable.getWriter();
+    const reader = body.getReader();
+    const pump = (async () => {
+      let cursor = 0;
+      let written = 0;
+      try {
+        while (written < rangeLength) {
+          const { done, value } = await reader.read();
+          if (done) {
+            await writer.abort(new Error('Cached stream ended before requested range'));
+            return;
+          }
+          if (!value || value.byteLength === 0) continue;
+          const chunkStart = cursor;
+          const chunkEnd = cursor + value.byteLength - 1;
+          cursor += value.byteLength;
+          if (chunkEnd < start) continue;
+
+          const sliceStart = Math.max(0, start - chunkStart);
+          const sliceEnd = Math.min(value.byteLength, end - chunkStart + 1);
+          const slice = value.subarray(sliceStart, sliceEnd);
+          await writer.write(slice);
+          written += slice.byteLength;
+        }
+        await reader.cancel().catch(() => {});
+        await writer.close();
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        await writer.abort(err).catch(() => {});
+      } finally {
+        reader.releaseLock();
+        writer.releaseLock();
+      }
+    })();
+    if (typeof waitUntil === 'function') waitUntil(pump);
+    else pump.catch(() => {});
+    return fixed.readable;
+  }
+
+  const reader = body.getReader();
+  let cursor = 0;
+  let sent = 0;
+  let released = false;
+  const release = () => {
+    if (!released) {
+      released = true;
+      reader.releaseLock();
+    }
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            release();
+            if (sent < rangeLength) controller.error(new Error('Cached stream ended before requested range'));
+            else controller.close();
+            return;
+          }
+          if (!value || value.byteLength === 0) continue;
+          const chunkStart = cursor;
+          const chunkEnd = cursor + value.byteLength - 1;
+          cursor += value.byteLength;
+          if (chunkEnd < start) continue;
+
+          const sliceStart = Math.max(0, start - chunkStart);
+          const sliceEnd = Math.min(value.byteLength, end - chunkStart + 1);
+          const slice = value.subarray(sliceStart, sliceEnd);
+          sent += slice.byteLength;
+          controller.enqueue(slice);
+
+          if (chunkEnd >= end) {
+            await reader.cancel().catch(() => {});
+            release();
+            controller.close();
+          }
+          return;
+        }
+      } catch (err) {
+        release();
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      await reader.cancel().catch(() => {});
+      release();
+    },
+  });
+}
+
 async function sliceCachedStreamRange(
   request: Request,
   cached: Response,
   clientHeaders: Headers,
+  waitUntil?: (promise: Promise<unknown>) => void,
 ): Promise<Response> {
   const rangeHeader = request.headers.get('Range');
   if (!rangeHeader) return new Response(cached.body, { status: cached.status, headers: clientHeaders });
@@ -156,42 +290,17 @@ async function sliceCachedStreamRange(
   }
 
   const { start, end } = parsed;
-  const reader = cached.body.getReader();
-  let cursor = 0;
-
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-          return;
-        }
-        const chunkStart = cursor;
-        const chunkEnd = cursor + value.byteLength - 1;
-        cursor += value.byteLength;
-        if (chunkEnd < start) continue;
-
-        const sliceStart = Math.max(0, start - chunkStart);
-        const sliceEnd = Math.min(value.byteLength, end - chunkStart + 1);
-        controller.enqueue(value.subarray(sliceStart, sliceEnd));
-
-        if (chunkEnd >= end) {
-          await reader.cancel();
-          controller.close();
-        }
-        return;
-      }
-    },
-    async cancel() {
-      await reader.cancel();
-    },
-  });
-
+  const stream = createSlicedRangeBody(cached.body, start, end, waitUntil);
   clientHeaders.set('Accept-Ranges', 'bytes');
   clientHeaders.set('Content-Range', `bytes ${start}-${end}/${declaredLen}`);
   clientHeaders.set('Content-Length', String(end - start + 1));
   return new Response(stream, { status: 206, headers: clientHeaders });
+}
+
+function isExpectedCachedMedia(cached: Response, kind: MediaKind): boolean {
+  if (cached.status !== 200) return false;
+  const ct = cached.headers.get('Content-Type') ?? '';
+  return kind === 'video' ? ct.startsWith('video/mp4') : ct === 'image/jpeg' || ct === 'image/png';
 }
 
 export const onRequestGet: PagesFunction<ICloudEnv> = async ({ request, params, env, waitUntil }) => {
@@ -211,18 +320,22 @@ export const onRequestGet: PagesFunction<ICloudEnv> = async ({ request, params, 
     return new Response('Forbidden', { status: 403 });
   }
 
-  const cache = getEdgeCache();
+  const cache = await getEdgeCache();
   const cacheKey = new Request(
-    new URL(`/_internal/lately-media?v=2&id=${encodeURIComponent(photoGuid)}&kind=${kind}`, request.url).toString(),
+    new URL(
+      `/_internal/lately-media?v=2&t=${await tokenTag(token)}&id=${encodeURIComponent(photoGuid)}&kind=${kind}`,
+      request.url,
+    ).toString(),
     { method: 'GET' },
   );
   const cached = cache ? await cache.match(cacheKey) : undefined;
-  if (cached) {
+  if (cached && isExpectedCachedMedia(cached, kind)) {
     const clientHeaders = buildClientHeaders(cached.headers, MEDIA_CLIENT_CACHE);
     return kind === 'video'
-      ? sliceCachedStreamRange(request, cached, clientHeaders)
+      ? sliceCachedStreamRange(request, cached, clientHeaders, waitUntil)
       : new Response(cached.body, { status: cached.status, headers: clientHeaders });
   }
+  if (cached) await cached.body?.cancel();
 
   let upstreamUrl: string | null;
   try {
@@ -233,21 +346,23 @@ export const onRequestGet: PagesFunction<ICloudEnv> = async ({ request, params, 
   }
   if (!upstreamUrl) return new Response('Media not found', { status: 404 });
 
-  let upstream: Response | null;
+  const signal = AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS);
+  let fetched: UpstreamResult;
   try {
-    upstream = await fetchValidatedUpstream(upstreamUrl);
-    if (upstream && (upstream.status === 401 || upstream.status === 403 || upstream.status === 404)) {
-      await upstream.body?.cancel();
+    fetched = await fetchValidatedUpstream(upstreamUrl, signal);
+    if (fetched.ok && (fetched.res.status === 401 || fetched.res.status === 403 || fetched.res.status === 404)) {
+      await fetched.res.body?.cancel();
       const freshUrl = await resolveICloudMediaUrl(token, photoGuid, kind, request.url, waitUntil, true);
       if (!freshUrl) return new Response('Media not found', { status: 404 });
-      upstream = await fetchValidatedUpstream(freshUrl);
+      fetched = await fetchValidatedUpstream(freshUrl, signal);
     }
   } catch (err) {
     console.error('[api/media] upstream fetch failed:', { photoGuid, kind, err });
     return new Response('Upstream fetch failed', { status: 502 });
   }
 
-  if (!upstream) return new Response('Forbidden upstream target', { status: 403 });
+  if (!fetched.ok) return new Response(fetched.message, { status: fetched.status });
+  const upstream = fetched.res;
   if (!upstream.ok) {
     const status = upstream.status;
     await upstream.body?.cancel();
@@ -276,11 +391,17 @@ export const onRequestGet: PagesFunction<ICloudEnv> = async ({ request, params, 
     'Content-Length': String(sanitized.payload.byteLength),
     'Cache-Control': MEDIA_CLIENT_CACHE,
     'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Content-Security-Policy': "default-src 'none'; sandbox; frame-ancestors 'none'",
     ...(kind === 'video' ? { 'Accept-Ranges': 'bytes' } : {}),
   };
 
-  await putEdgeCache(cache, cacheKey, new Response(sanitized.payload, { status: 200, headers }), MEDIA_EDGE_TTL_SEC, waitUntil);
+  await putEdgeCache(
+    cache,
+    cacheKey,
+    new Response(sanitized.payload, { status: 200, headers }),
+    MEDIA_EDGE_TTL_SEC,
+    kind === 'video' ? undefined : waitUntil,
+  );
   return kind === 'video'
     ? sliceBufferRange(request, sanitized.payload, headers)
     : new Response(sanitized.payload, { status: 200, headers });

@@ -20,9 +20,17 @@ function toBase64Url(bytes: Uint8Array): string {
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
+  const ba = textEncoder.encode(a);
+  const bb = textEncoder.encode(b);
+  if (ba.byteLength !== bb.byteLength) return false;
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (left: ArrayBufferView, right: ArrayBufferView) => boolean;
+  };
+  if (typeof subtle.timingSafeEqual === 'function') {
+    return subtle.timingSafeEqual(ba, bb);
+  }
   let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  for (let i = 0; i < ba.byteLength; i++) diff |= ba[i]! ^ bb[i]!;
   return diff === 0;
 }
 
@@ -57,12 +65,15 @@ export function isSameOriginApiRequest(request: Request): boolean {
   }
 
   const origin = request.headers.get('Origin');
-  return origin ? origin === reqOrigin : matchesOrigin(referer, reqOrigin);
+  return origin ? matchesOrigin(origin, reqOrigin) : matchesOrigin(referer, reqOrigin);
 }
 
 export function isCrossSiteHotlink(request: Request): boolean {
   const fetchSite = request.headers.get('Sec-Fetch-Site')?.toLowerCase();
-  return Boolean(fetchSite && fetchSite !== 'same-origin');
+  if (fetchSite) return fetchSite !== 'same-origin';
+  const referer = request.headers.get('Referer');
+  if (!referer) return false;
+  return !matchesOrigin(referer, new URL(request.url).origin);
 }
 
 export async function createMediaSigner(

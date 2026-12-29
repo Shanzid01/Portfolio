@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { signMediaPath } from '../_auth';
 import { parseICloudAlbumSource } from '../_icloud';
+import { onRequest as apiMiddleware } from '../_middleware';
 import { onRequestGet as latelyGet } from '../lately';
 import { onRequestGet as mediaGet } from '../media/[id]';
 
@@ -217,7 +218,7 @@ describe('GET /api/lately', () => {
     expect(webstreamCalls).toBe(1);
 
     const warmFeed = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: 'TokenA' }));
-    expect(warmFeed.headers.get('Cache-Control')).toBe('private, max-age=600');
+    expect(warmFeed.headers.get('Cache-Control')).toBe('private, max-age=30');
     expect(warmFeed.headers.get('Age')).toBeNull();
     expect(webstreamCalls).toBe(1);
 
@@ -345,7 +346,7 @@ describe('GET /api/media/[id]', () => {
     );
     expect(jpgRes.status).toBe(200);
     expect(jpgRes.headers.get('Content-Type')).toBe('image/jpeg');
-    expect(jpgRes.headers.get('Content-Security-Policy')).toBe("default-src 'none'; sandbox");
+    expect(jpgRes.headers.get('Content-Security-Policy')).toBe("default-src 'none'; sandbox; frame-ancestors 'none'");
     expect(new TextDecoder('latin1').decode(new Uint8Array(await jpgRes.arrayBuffer()))).not.toContain('HOME_GPS_SECRET');
 
     const pngWithSecret = makePngWithExif('PNG_GPS_SECRET');
@@ -707,5 +708,288 @@ describe('CloudKit public shared albums (photos.icloud.com)', () => {
       makeContext({ id: 'ASSET_EDITED_LIVE_1234' }, { ICLOUD_ALBUM_TOKEN: albumUrl }, `https://shanzid.com${feed.items[1]!.src}`),
     );
     expect(ssrfMediaRes.status).toBe(502);
+  });
+
+  it('prefers master medium JPEG over asset thumbnail and passes redirect: manual on CloudKit calls', async () => {
+    const albumUrl = 'https://photos.icloud.com/shared/album/A123456789012345678901234';
+    const seenInits: Array<RequestInit | undefined> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('ckdatabasews.icloud.com')) seenInits.push(init);
+        if (url.includes('/public/records/resolve')) {
+          return Response.json({
+            results: [
+              {
+                zoneID: { zoneName: 'SharedCollection-TEST' },
+                anonymousPublicAccess: { token: 'AUTH', databasePartition: 'https://p164-ckdatabasews.icloud.com:443' },
+              },
+            ],
+          });
+        }
+        if (url.includes('/shared/records/query')) {
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          if (body.query?.recordType === 'HyperionIndexCountLookup') {
+            return Response.json({ records: [{ fields: { itemCount: { value: 1 } } }] });
+          }
+          return Response.json({
+            records: [
+              {
+                recordName: 'MASTER_HIGHRES',
+                recordType: 'CPLMaster',
+                fields: {
+                  dataClassType: { value: 1 },
+                  resJPEGMedRes: { value: { downloadURL: 'https://cvws-h2.icloud-content.com/B/med/${f}' } },
+                  resJPEGMedWidth: { value: 2048 },
+                  resJPEGMedHeight: { value: 1536 },
+                },
+              },
+              {
+                recordName: 'ASSET_THUMB_ONLY_1234',
+                recordType: 'CPLAsset',
+                fields: {
+                  masterRef: { value: { recordName: 'MASTER_HIGHRES' } },
+                  assetDate: { value: 1798405127000 },
+                  resJPEGThumbRes: { value: { downloadURL: 'https://cvws-h2.icloud-content.com/B/thumb/${f}' } },
+                  resJPEGThumbWidth: { value: 480 },
+                  resJPEGThumbHeight: { value: 360 },
+                },
+              },
+            ],
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }),
+    );
+
+    const res = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: albumUrl }));
+    const body = (await res.json()) as { items: Array<{ w: number; h: number }> };
+    expect(body.items).toHaveLength(1);
+    expect(body.items[0]!.w).toBe(2048);
+    expect(seenInits.every((init) => init?.redirect === 'manual' && init?.signal instanceof AbortSignal)).toBe(true);
+  });
+});
+
+describe('API hardening (middleware, isolated named cache, token-rotation media bust, cross-site Referer, FixedLengthStream)', () => {
+  it('applies defense-in-depth headers on all /api/* responses and no-store on errors via _middleware', async () => {
+    const okRes = await apiMiddleware({
+      next: async () => Response.json({ ok: true }),
+    } as unknown as Parameters<typeof apiMiddleware>[0]);
+    expect(okRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(okRes.headers.get('X-Frame-Options')).toBe('DENY');
+    expect(okRes.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(okRes.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(okRes.headers.get('X-Robots-Tag')).toBe('noindex');
+    expect(okRes.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+
+    const errRes = await apiMiddleware({
+      next: async () => new Response('Forbidden', { status: 403 }),
+    } as unknown as Parameters<typeof apiMiddleware>[0]);
+    expect(errRes.headers.get('Cache-Control')).toBe('no-store');
+    expect(errRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+
+    const media206 = await apiMiddleware({
+      next: async () =>
+        new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 206,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Content-Length': '4',
+            'Content-Range': 'bytes 0-3/100',
+            'Content-Security-Policy': "default-src 'none'; sandbox; frame-ancestors 'none'",
+          },
+        }),
+    } as unknown as Parameters<typeof apiMiddleware>[0]);
+    expect(media206.status).toBe(206);
+    expect(media206.headers.get('Content-Security-Policy')).toBe("default-src 'none'; sandbox; frame-ancestors 'none'");
+    expect(media206.headers.get('Content-Length')).toBe('4');
+  });
+
+  it('handles multi-chunk FixedLengthStream range slicing, premature-EOF abort, and readBoundedBytes declared-vs-actual Content-Length mismatch', async () => {
+    const mp4 = makeMp4WithGps('+43.65-079.38/');
+    const fixedLengths: number[] = [];
+    class StrictFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
+      constructor(expectedLength: number) {
+        let written = 0;
+        super({
+          transform(chunk, controller) {
+            written += chunk.byteLength;
+            if (written > expectedLength) throw new Error('Exceeded FixedLengthStream length');
+            controller.enqueue(chunk);
+          },
+          flush(controller) {
+            if (written !== expectedLength) controller.error(new Error('Truncated FixedLengthStream'));
+          },
+        });
+        fixedLengths.push(expectedLength);
+      }
+    }
+    vi.stubGlobal('FixedLengthStream', StrictFixedLengthStream);
+
+    const makeChunkedStream = (bytes: Uint8Array, chunkSize: number) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(0));
+          for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+            controller.enqueue(bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength)));
+          }
+          controller.close();
+        },
+      });
+
+    let truncatedMode = false;
+    const multiChunkCache = {
+      match: async () => {
+        const body = truncatedMode
+          ? makeChunkedStream(mp4.subarray(0, 12), 5)
+          : makeChunkedStream(mp4, 7);
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(mp4.byteLength) },
+        });
+      },
+      put: async () => {},
+    } as unknown as Cache;
+    vi.stubGlobal('caches', { open: async () => multiChunkCache });
+
+    const waitTasks: Array<Promise<unknown>> = [];
+    const vidUrl = `https://shanzid.com${await signMediaPath('VIDEO_GUID_9999', 'video', 'TokenA')}`;
+    const ctx = {
+      ...makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, vidUrl, { Range: 'bytes=10-29' }),
+      waitUntil: (p: Promise<unknown>) => waitTasks.push(p),
+    } as unknown as Parameters<typeof mediaGet>[0];
+    const multiRes = await mediaGet(ctx);
+    expect(multiRes.status).toBe(206);
+    expect(multiRes.headers.get('Content-Length')).toBe('20');
+    expect(fixedLengths).toEqual([20]);
+    expect(new Uint8Array(await multiRes.arrayBuffer())).toEqual(mp4.subarray(10, 30));
+    await Promise.all(waitTasks);
+    expect(waitTasks.length).toBeGreaterThan(0);
+
+    truncatedMode = true;
+    const truncRes = await mediaGet(
+      makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, vidUrl, { Range: 'bytes=10-29' }),
+    );
+    await expect(truncRes.arrayBuffer()).rejects.toThrow();
+
+    vi.stubGlobal('caches', undefined);
+    const jpg = makeJpegWithExif('SECRET');
+    let declaredHeader = '';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith('/sharedstreams/webstream')) {
+          return Response.json({
+            photos: [{ photoGuid: 'PHOTO_GUID_1234', dateCreated: '2026-10-01T12:00:00Z', derivatives: { '1': { checksum: 'C1', width: 1200, height: 1600 } } }],
+          });
+        }
+        if (url.endsWith('/sharedstreams/webasseturls')) {
+          return Response.json({ items: { C1: { url_location: 'cvws.icloud-content.com', url_path: '/B/j.jpg' } } });
+        }
+        return new Response(makeChunkedStream(jpg, 5), {
+          status: 200,
+          headers: { 'Content-Length': declaredHeader },
+        });
+      }),
+    );
+
+    const imgUrl = `https://shanzid.com${await signMediaPath('PHOTO_GUID_1234', 'image', 'TokenA')}`;
+    declaredHeader = String(jpg.byteLength + 20);
+    const shorterRes = await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, imgUrl, {}));
+    expect(shorterRes.status).toBe(200);
+    expect(new TextDecoder('latin1').decode(await shorterRes.arrayBuffer())).not.toContain('SECRET');
+
+    declaredHeader = '4';
+    const longerRes = await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, imgUrl, {}));
+    expect(longerRes.status).toBe(200);
+    expect(new TextDecoder('latin1').decode(await longerRes.arrayBuffer())).not.toContain('SECRET');
+  });
+
+  it('isolates /api/media cache via caches.open and busts cached media on token rotation, blocks cross-origin Referer without Sec-Fetch-Site, and streams via FixedLengthStream', async () => {
+    const namedCache = makeFakeEdgeCache(true);
+    const openSpy = vi.fn(async () => namedCache);
+    vi.stubGlobal('caches', { open: openSpy });
+
+    const fixedLengths: number[] = [];
+    class FakeFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
+      constructor(expectedLength: number) {
+        super();
+        fixedLengths.push(expectedLength);
+      }
+    }
+    vi.stubGlobal('FixedLengthStream', FakeFixedLengthStream);
+
+    const jpgA = makeJpegWithExif('SECRET_A');
+    const mp4 = makeMp4WithGps('+43.65-079.38/');
+    let imgHits = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith('/sharedstreams/webstream')) {
+          return Response.json({
+            photos: [
+              {
+                photoGuid: 'PHOTO_GUID_1234',
+                dateCreated: '2026-10-01T12:00:00Z',
+                derivatives: { '1': { checksum: 'IMG_CS', width: 1200, height: 1600 } },
+              },
+              {
+                photoGuid: 'VIDEO_GUID_9999',
+                mediaAssetType: 'video',
+                dateCreated: '2026-10-02T12:00:00Z',
+                derivatives: {
+                  poster: { checksum: 'IMG_CS', width: 1200, height: 720 },
+                  '720p': { checksum: 'VID_CS', width: 1280, height: 720, fileSize: 1000 },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith('/sharedstreams/webasseturls')) {
+          return Response.json({
+            items: {
+              IMG_CS: { url_location: 'cvws.icloud-content.com', url_path: '/B/img.jpg' },
+              VID_CS: { url_location: 'cvws.icloud-content.com', url_path: '/B/vid.mp4' },
+            },
+          });
+        }
+        if (url.endsWith('/B/img.jpg')) {
+          imgHits++;
+          return new Response(jpgA, { status: 200, headers: { 'Content-Length': String(jpgA.byteLength) } });
+        }
+        if (url.endsWith('/B/vid.mp4')) {
+          return new Response(mp4, { status: 200, headers: { 'Content-Length': String(mp4.byteLength) } });
+        }
+        return new Response('not found', { status: 404 });
+      }),
+    );
+
+    const urlTokA = `https://shanzid.com${await signMediaPath('PHOTO_GUID_1234', 'image', 'TokenA')}`;
+    const hotlinkRes = await mediaGet(
+      makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, urlTokA, { Referer: 'https://evil.example/' }),
+    );
+    expect(hotlinkRes.status).toBe(403);
+
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, urlTokA, {}))).status).toBe(200);
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, urlTokA, {}))).status).toBe(200);
+    expect(imgHits).toBe(1);
+    expect(openSpy).toHaveBeenCalledWith('lately-internal-v1');
+
+    const urlTokB = `https://shanzid.com${await signMediaPath('PHOTO_GUID_1234', 'image', 'TokenB')}`;
+    expect((await mediaGet(makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'TokenB' }, urlTokB, {}))).status).toBe(200);
+    expect(imgHits).toBe(2);
+
+    const vidUrl = `https://shanzid.com${await signMediaPath('VIDEO_GUID_9999', 'video', 'TokenA')}`;
+    expect((await mediaGet(makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, vidUrl, { Range: 'bytes=0-1' }))).status).toBe(206);
+    const warmRange = await mediaGet(
+      makeContext({ id: 'VIDEO_GUID_9999' }, { ICLOUD_ALBUM_TOKEN: 'TokenA' }, vidUrl, { Range: 'bytes=2-9' }),
+    );
+    expect(warmRange.status).toBe(206);
+    expect(warmRange.headers.get('Content-Length')).toBe('8');
+    expect(fixedLengths).toContain(8);
+    expect((await warmRange.arrayBuffer()).byteLength).toBe(8);
   });
 });

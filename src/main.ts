@@ -14,6 +14,20 @@ if (lowPower) document.documentElement.classList.add('low-power');
 const motion = createMotionController();
 const announce = createLiveAnnouncer(document.getElementById('liveAnnouncer'));
 
+if (!document.documentElement.classList.contains('fonts-ready')) {
+  const markFontsReady = () => document.documentElement.classList.add('fonts-ready');
+  const fallbackTimer = window.setTimeout(markFontsReady, 350);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => {
+      window.clearTimeout(fallbackTimer);
+      markFontsReady();
+    }, markFontsReady);
+  } else {
+    window.clearTimeout(fallbackTimer);
+    markFontsReady();
+  }
+}
+
 mountCopyEmailButtons(announce);
 mountWorkGallery(motion, announce);
 mountKindWords(motion, announce);

@@ -47,7 +47,38 @@ function parseLatelyPayload(payload: unknown): LatelyItem[] {
   return valid;
 }
 
-function createPhotoTile(item: LatelyItem, delayMs: number, isWide: boolean): HTMLElement {
+function extractUrlExp(rawUrl: string | undefined): number {
+  if (!rawUrl) return 0;
+  try {
+    const exp = Number(new URL(rawUrl, window.location.origin).searchParams.get('exp'));
+    return Number.isSafeInteger(exp) && exp > 0 ? exp : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function earliestSignedExp(items: readonly LatelyItem[]): number {
+  let minExp = Infinity;
+  for (const item of items) {
+    for (const exp of [extractUrlExp(item.src), extractUrlExp(item.videoSrc)]) {
+      if (exp > 0 && exp < minExp) minExp = exp;
+    }
+  }
+  return Number.isFinite(minExp) ? minExp : 0;
+}
+
+interface TileMediaRef {
+  img: HTMLImageElement;
+  video?: HTMLVideoElement;
+}
+
+function createPhotoTile(
+  item: LatelyItem,
+  delayMs: number,
+  isWide: boolean,
+  mediaMap: Map<string, TileMediaRef>,
+  onMediaError: () => void,
+): HTMLElement {
   const figure = document.createElement('figure');
   figure.className = isWide ? 'photo-tile tile-wide' : 'photo-tile';
   figure.style.setProperty('--c-delay', `${delayMs}ms`);
@@ -59,8 +90,10 @@ function createPhotoTile(item: LatelyItem, delayMs: number, isWide: boolean): HT
   img.loading = 'lazy';
   img.decoding = 'async';
   img.draggable = false;
+  img.addEventListener('error', onMediaError);
   figure.append(img);
 
+  let videoEl: HTMLVideoElement | undefined;
   if (item.videoSrc) {
     const video = document.createElement('video');
     video.src = item.videoSrc;
@@ -71,20 +104,23 @@ function createPhotoTile(item: LatelyItem, delayMs: number, isWide: boolean): HT
     video.setAttribute('muted', '');
     video.setAttribute('playsinline', '');
     video.setAttribute('aria-label', item.alt || (item.date ? `Clip from ${item.date}` : 'Personal video clip'));
-    video.addEventListener(
-      'playing',
-      () => {
-        if (typeof video.requestVideoFrameCallback === 'function') {
-          video.requestVideoFrameCallback(() => video.classList.add('is-ready'));
-        } else {
-          requestAnimationFrame(() => video.classList.add('is-ready'));
-        }
-      },
-      { once: true },
-    );
-    video.addEventListener('error', () => video.classList.remove('is-ready'));
+    video.addEventListener('playing', () => {
+      if (video.classList.contains('is-ready')) return;
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        video.requestVideoFrameCallback(() => video.classList.add('is-ready'));
+      } else {
+        requestAnimationFrame(() => video.classList.add('is-ready'));
+      }
+    });
+    video.addEventListener('error', () => {
+      video.classList.remove('is-ready');
+      onMediaError();
+    });
     figure.append(video);
+    videoEl = video;
   }
+
+  mediaMap.set(item.id, { img, ...(videoEl ? { video: videoEl } : {}) });
 
   if (item.date) {
     const caption = document.createElement('figcaption');
@@ -95,11 +131,16 @@ function createPhotoTile(item: LatelyItem, delayMs: number, isWide: boolean): HT
   return figure;
 }
 
-function buildColumnEl(col: CollageColumn, counter: { value: number }): HTMLElement {
+function buildColumnEl(
+  col: CollageColumn,
+  counter: { value: number },
+  mediaMap: Map<string, TileMediaRef>,
+  onMediaError: () => void,
+): HTMLElement {
   const el = document.createElement('div');
   el.className = `collage-col ${col.kind}`;
   const add = (item: LatelyItem, wide: boolean) => {
-    el.append(createPhotoTile(item, Math.min(counter.value++, 10) * 32, wide));
+    el.append(createPhotoTile(item, Math.min(counter.value++, 10) * 32, wide, mediaMap, onMediaError));
   };
   if (col.kind === 'col-land-top' && col.wide) {
     add(col.wide, true);
@@ -151,10 +192,45 @@ export function mountLatelyCollage(motion: MotionController): void {
     let springVel = 0;
     let springLastNow = 0;
     let springRaf = 0;
+    let signedExp = earliestSignedExp(items);
+    let refreshInFlight = false;
+    let lastRefreshAt = 0;
+
+    const mediaMap = new Map<string, TileMediaRef>();
+    const refreshSignedUrls = () => {
+      const now = Date.now();
+      if (refreshInFlight || now - lastRefreshAt < 15_000) return;
+      refreshInFlight = true;
+      lastRefreshAt = now;
+      fetch('/api/lately', { cache: 'no-cache' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((payload) => {
+          const fresh = parseLatelyPayload(payload);
+          if (!fresh.length) return;
+          signedExp = earliestSignedExp(fresh);
+          for (const item of fresh) {
+            const ref = mediaMap.get(item.id);
+            if (!ref) continue;
+            if (ref.img.getAttribute('src') !== item.src && (!ref.img.complete || ref.img.naturalWidth === 0)) {
+              ref.img.src = item.src;
+            }
+            if (ref.video && item.videoSrc && ref.video.getAttribute('src') !== item.videoSrc) {
+              const wasVisible = visibleVideos.has(ref.video);
+              ref.video.classList.remove('is-ready');
+              ref.video.src = item.videoSrc;
+              if (wasVisible && canPlayVideos()) startVideo(ref.video);
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          refreshInFlight = false;
+        });
+    };
 
     const frag = document.createDocumentFragment();
     const counter = { value: 0 };
-    for (const col of columns) frag.append(buildColumnEl(col, counter));
+    for (const col of columns) frag.append(buildColumnEl(col, counter, mediaMap, refreshSignedUrls));
     track!.replaceChildren(frag);
 
     const visibleVideos = new Set<HTMLVideoElement>();
@@ -442,7 +518,12 @@ export function mountLatelyCollage(motion: MotionController): void {
     ).observe(scroller!);
 
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) { stopCoast(); stopSpring(); }
+      if (document.hidden) {
+        stopCoast();
+        stopSpring();
+      } else if (signedExp > 0 && Date.now() / 1000 >= signedExp - 300) {
+        refreshSignedUrls();
+      }
       syncVideos();
     });
     motion.subscribe(() => {
