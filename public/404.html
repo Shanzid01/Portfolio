@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Not found — Shanzid Shaiham</title>
   <meta name="robots" content="noindex" />
+  <meta name="theme-color" content="#FFFFFF" />
   <link rel="icon" href="/favicon.ico" sizes="32x32" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <style>
     @font-face {
       font-family: 'IBM Plex Sans';
@@ -15,12 +17,13 @@
       font-display: swap;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { color-scheme: light; }
     body {
       font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
       background: #FFFFFF;
       color: #111111;
       -webkit-font-smoothing: antialiased;
-      padding: 108px 26px;
+      padding: 108px max(26px, env(safe-area-inset-right)) 108px max(26px, env(safe-area-inset-left));
     }
     main { max-width: 650px; margin: 0 auto; }
     h1 { font-size: 25px; font-weight: 500; letter-spacing: -0.025em; margin-bottom: 12px; }

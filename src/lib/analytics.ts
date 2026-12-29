@@ -12,7 +12,8 @@ interface ClarityWindow extends Window {
 
 export function mountAnalytics(lowPower: boolean): void {
   if (!import.meta.env.PROD || !PROD_HOSTS.has(window.location.hostname)) return;
-  if (lowPower || navigator.doNotTrack === '1' || isConstrainedNetwork()) return;
+  const nav = navigator as Navigator & { globalPrivacyControl?: boolean };
+  if (lowPower || navigator.doNotTrack === '1' || nav.globalPrivacyControl || isConstrainedNetwork()) return;
 
   const start = () => {
     const win = window as ClarityWindow;

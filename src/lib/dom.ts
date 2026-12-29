@@ -31,7 +31,7 @@ export function createLiveAnnouncer(element: HTMLElement | null): LiveAnnouncer 
       clearTimer = window.setTimeout(() => {
         clearTimer = 0;
         element.textContent = '';
-      }, 1500);
+      }, 3500);
     }, 30);
   };
 }
@@ -45,21 +45,20 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     }
   }
 
+  const textarea = document.createElement('textarea');
+  const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   try {
-    const textarea = document.createElement('textarea');
     textarea.value = text;
     textarea.setAttribute('readonly', '');
     textarea.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;font-size:16px';
-    document.body.appendChild(textarea);
-
-    const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    document.body.append(textarea);
     textarea.focus({ preventScroll: true });
     textarea.setSelectionRange(0, text.length);
-    const copied = document.execCommand('copy');
-    textarea.remove();
-    activeElement?.focus({ preventScroll: true });
-    return copied;
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    textarea.remove();
+    activeElement?.focus({ preventScroll: true });
   }
 }

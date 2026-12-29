@@ -43,14 +43,17 @@ function createTracker(x: number, y: number, scroll: number, idx: number, pointe
 
 function reanchorTracker(tr: DragTracker, x: number, scroll: number, idx: number): void {
   const now = performance.now();
-  tr.startX = x;
+  const dx = x - tr.startX;
+  const trim = Math.sign(dx) * Math.min(8, Math.abs(dx));
+  const dt = now - tr.lastT;
+  tr.startX = tr.startX + trim;
   tr.startScroll = scroll;
   tr.startIdx = idx;
   tr.curX = x;
+  tr.vel = dt >= 4 ? clamp((x - tr.lastX) / dt, -4, 4) : 0;
+  tr.velT = now;
   tr.lastX = x;
   tr.lastT = now;
-  tr.vel = 0;
-  tr.velT = now;
 }
 
 function sampleDrag(tr: DragTracker, x: number): void {
@@ -58,7 +61,8 @@ function sampleDrag(tr: DragTracker, x: number): void {
   const dt = now - tr.lastT;
   tr.curX = x;
   if (dt >= 4) {
-    tr.vel = 0.65 * clamp((x - tr.lastX) / dt, -4, 4) + 0.35 * tr.vel;
+    const inst = clamp((x - tr.lastX) / dt, -4, 4);
+    tr.vel = dt > 110 ? inst : 0.65 * inst + 0.35 * tr.vel;
     tr.velT = now;
     tr.lastX = x;
     tr.lastT = now;
@@ -118,13 +122,18 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
 
   const captionWheel = {
     timer: 0, active: false, startIdx: 0, sumX: 0, peak: 0,
-    lastAbs: 0, lastSign: 0, lastT: 0, vel: 0, snappedUntil: 0,
+    lastAbs: 0, lastSign: 0, lastT: 0, lastEventT: 0, vel: 0, snappedUntil: 0,
   };
 
-  function cancelCaptionWheel(): void {
+  function cancelCaptionWheel(snapIfActive = false): void {
     window.clearTimeout(captionWheel.timer);
     captionWheel.timer = 0;
+    const wasActive = captionWheel.active;
     captionWheel.active = false;
+    if (wasActive) {
+      rail!.style.scrollSnapType = '';
+      if (snapIfActive) smoothGlideTo(activeIdx);
+    }
   }
 
   function measureLayout(): void {
@@ -195,10 +204,14 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
 
     if (nearest !== activeIdx) {
       activeIdx = nearest;
+      const focusedEl = document.activeElement;
       nodes.forEach((node, idx) => {
         const active = idx === activeIdx;
         node.card.dataset.active = active ? 'true' : 'false';
         node.caption.classList.toggle('is-active', active);
+        if (!active && focusedEl && node.caption.contains(focusedEl)) {
+          nodes[activeIdx]?.tickBtn.focus({ preventScroll: true });
+        }
         node.caption.inert = !active;
         if (active) { node.caption.removeAttribute('aria-hidden'); node.tickBtn.setAttribute('aria-current', 'step'); }
         else { node.caption.setAttribute('aria-hidden', 'true'); node.tickBtn.removeAttribute('aria-current'); }
@@ -314,6 +327,7 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
     }
     if (!dragMoved) return;
     const endX = event instanceof PointerEvent && event.type === 'pointerup' ? event.clientX : tr.curX;
+    if (event instanceof PointerEvent && event.type === 'pointerup' && endX !== tr.lastX) sampleDrag(tr, endX);
     finishSwipe(tr, endX);
     window.clearTimeout(suppressTimer);
     suppressTimer = window.setTimeout(() => {
@@ -325,7 +339,7 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
 
   rail.addEventListener('pointerdown', (event) => {
     if (event.pointerType !== 'mouse' || event.button !== 0) return;
-    cancelCaptionWheel();
+    cancelCaptionWheel(true);
     window.clearTimeout(suppressTimer);
     suppressTimer = 0;
     dragMoved = false;
@@ -368,7 +382,7 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
       endCaptionTouch();
       return;
     }
-    cancelCaptionWheel();
+    cancelCaptionWheel(true);
     const t = e.touches[0]!;
     touchLock = null;
     touchDrag = createTracker(t.clientX, t.clientY, rail.scrollLeft, activeIdx);
@@ -405,29 +419,41 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
     captionWheel.active = false;
     renderVisuals();
     let target = activeIdx;
-    if (target === captionWheel.startIdx && (Math.abs(captionWheel.sumX) > 28 || captionWheel.peak > 9)) {
-      target = clamp(captionWheel.startIdx + (captionWheel.sumX > 0 ? 1 : -1), 0, nodes.length - 1);
+    const dir = Math.sign(captionWheel.sumX);
+    const hasIntent = Math.abs(captionWheel.sumX) > 28 || captionWheel.peak > 9;
+    if (hasIntent && dir !== 0 && (dir > 0 ? target <= captionWheel.startIdx : target >= captionWheel.startIdx)) {
+      target = clamp(captionWheel.startIdx + dir, 0, nodes.length - 1);
     }
     captionWheel.snappedUntil = performance.now() + 420;
     smoothGlideTo(target, captionWheel.vel);
   }
 
   captionBand.addEventListener('wheel', (e) => {
-    const rawDx = e.deltaMode === 1 ? e.deltaX * 40 : e.deltaX;
-    const rawDy = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
-    if (Math.abs(rawDx) <= Math.abs(rawDy) || Math.abs(rawDx) < 0.5) return;
+    const eDx = e.deltaMode === 1 ? e.deltaX * 40 : e.deltaX;
+    const eDy = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
+    const rawDx = Math.abs(eDx) > Math.abs(eDy) ? eDx : e.shiftKey ? eDy : 0;
+    if (Math.abs(rawDx) < 0.5) return;
     e.preventDefault();
 
     const now = performance.now(), absDx = Math.abs(rawDx), sign = Math.sign(rawDx);
+    const dtSinceLast = now - captionWheel.lastEventT;
+    captionWheel.lastEventT = now;
     if (!captionWheel.active && now < captionWheel.snappedUntil) {
-      const fresh = (sign !== captionWheel.lastSign && absDx > 4) || (absDx > captionWheel.lastAbs + 5 && absDx > 8);
+      const fresh =
+        (sign !== captionWheel.lastSign && absDx > 4) ||
+        (absDx > captionWheel.lastAbs + 5 && absDx > 8) ||
+        (dtSinceLast >= 80 && absDx > 8);
       captionWheel.lastAbs = absDx;
-      if (!fresh) return;
+      if (!fresh) {
+        if (dtSinceLast < 80) captionWheel.snappedUntil = Math.max(captionWheel.snappedUntil, now + 180);
+        return;
+      }
     }
     if (!captionWheel.active) {
+      const baseIdx = glideTargetIdx ?? activeIdx;
       cancelGlide(false);
       captionWheel.active = true;
-      captionWheel.startIdx = activeIdx;
+      captionWheel.startIdx = baseIdx;
       captionWheel.sumX = 0;
       captionWheel.peak = 0;
       captionWheel.vel = 0;
@@ -467,7 +493,8 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
 
   const onTickKeyDown = (e: KeyboardEvent) => {
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-    const baseIdx = glideTargetIdx ?? activeIdx;
+    const focusedIdx = tickBtns.indexOf(document.activeElement as HTMLButtonElement);
+    const baseIdx = focusedIdx >= 0 ? focusedIdx : (glideTargetIdx ?? activeIdx);
     const next =
       e.key === 'ArrowRight' ? Math.min(nodes.length - 1, baseIdx + 1) :
       e.key === 'ArrowLeft' ? Math.max(0, baseIdx - 1) :
@@ -477,7 +504,7 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
     e.preventDefault();
     e.stopPropagation();
     nodes[next]?.tickBtn.focus();
-    if (next !== baseIdx) goToSlide(next);
+    if (next !== (glideTargetIdx ?? activeIdx)) goToSlide(next);
   };
 
   const onDocumentKeyDown = (e: KeyboardEvent) => {
@@ -569,9 +596,12 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
     };
     const onLoaded = () => {
       if (document.hidden) {
-        document.addEventListener('visibilitychange', () => {
-          if (!document.hidden) scheduleIdle(warmHeroVideo, 1500, 200);
-        }, { once: true });
+        const onVisible = () => {
+          if (document.hidden) return;
+          document.removeEventListener('visibilitychange', onVisible);
+          scheduleIdle(warmHeroVideo, 1500, 200);
+        };
+        document.addEventListener('visibilitychange', onVisible);
         return;
       }
       scheduleIdle(warmHeroVideo, 1500, 200);
