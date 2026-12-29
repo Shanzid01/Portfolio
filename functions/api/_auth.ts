@@ -1,6 +1,7 @@
 import type { MediaKind } from './_icloud';
 
 const MEDIA_SIG_TTL_SECONDS = 7200;
+const MEDIA_SIG_BUCKET_SECONDS = 3600;
 const textEncoder = new TextEncoder();
 
 async function deriveHmacKey(secret: string): Promise<CryptoKey> {
@@ -81,7 +82,8 @@ export async function createMediaSigner(
 ): Promise<(photoGuid: string, kind: MediaKind, nowMs?: number) => Promise<string>> {
   const key = await deriveHmacKey(secret);
   return async (photoGuid: string, kind: MediaKind, nowMs = Date.now()): Promise<string> => {
-    const exp = Math.floor(nowMs / 1000) + MEDIA_SIG_TTL_SECONDS;
+    const nowSec = Math.floor(nowMs / 1000);
+    const exp = Math.floor(nowSec / MEDIA_SIG_BUCKET_SECONDS) * MEDIA_SIG_BUCKET_SECONDS + MEDIA_SIG_TTL_SECONDS;
     const sig = await signWithKey(key, photoGuid, kind, exp);
     const params = new URLSearchParams();
     if (kind === 'video') params.set('kind', 'video');

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { signMediaPath } from '../_auth';
+import { signMediaPath, verifyMediaSignature } from '../_auth';
 import { parseICloudAlbumSource } from '../_icloud';
 import { onRequest as apiMiddleware } from '../_middleware';
 import { onRequestGet as latelyGet } from '../lately';
@@ -231,6 +231,160 @@ describe('GET /api/lately', () => {
     const rotatedFeed = await latelyGet(makeContext({}, { ICLOUD_ALBUM_TOKEN: 'TokenB' }));
     expect(rotatedFeed.status).toBe(200);
     expect(webstreamCalls).toBe(2);
+  });
+
+  it('serves stale cached manifest immediately after 60s, deduplicates background refreshes, updates emptied albums, skips SWR on /api/media, and quantizes signed URLs to 1-hour buckets', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const hourStart = Date.UTC(2026, 9, 5, 14, 0, 0);
+    const hourEnd = Date.UTC(2026, 9, 5, 14, 59, 59);
+    const nextHour = Date.UTC(2026, 9, 5, 15, 0, 0);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(hourStart);
+
+    const urlAtStart = await signMediaPath('PHOTO_GUID_1234', 'image', 'BucketTok', hourStart);
+    const urlAtEnd = await signMediaPath('PHOTO_GUID_1234', 'image', 'BucketTok', hourEnd);
+    const urlNextHour = await signMediaPath('PHOTO_GUID_1234', 'image', 'BucketTok', nextHour);
+    expect(urlAtStart).toBe(urlAtEnd);
+    expect(urlNextHour).not.toBe(urlAtStart);
+    const expAtEnd = Number(new URL(`https://shanzid.com${urlAtEnd}`).searchParams.get('exp'));
+    expect(expAtEnd - Math.floor(hourEnd / 1000)).toBe(3601);
+    expect(
+      await verifyMediaSignature(new Request(`https://shanzid.com${urlAtEnd}`), 'PHOTO_GUID_1234', 'image', 'BucketTok', hourEnd),
+    ).toBe(true);
+
+    const cachedHeaders: Array<{ key: string; cc: string | null }> = [];
+    const baseCache = makeFakeEdgeCache();
+    const edgeCache: Cache = {
+      ...baseCache,
+      put: async (req: RequestInfo | URL, res: Response) => {
+        const key = typeof req === 'string' ? req : req instanceof URL ? req.toString() : req.url;
+        cachedHeaders.push({ key, cc: res.headers.get('Cache-Control') });
+        return baseCache.put(req, res);
+      },
+    } as unknown as Cache;
+    vi.stubGlobal('caches', { open: async () => edgeCache });
+
+    const jpg = makeJpegWithExif('EXIF');
+    let albumVersion = 1;
+    let emptyAlbum = false;
+    let failUpstream = false;
+    let webstreamGate: Promise<void> | null = null;
+    let webstreamCalls = 0;
+    let failedAttempts = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith('/webstream')) {
+          if (webstreamGate) await webstreamGate;
+          if (failUpstream) {
+            failedAttempts++;
+            return new Response('upstream down', { status: 500 });
+          }
+          webstreamCalls++;
+          return Response.json({
+            photos: emptyAlbum
+              ? []
+              : [
+                  {
+                    photoGuid: `PHOTO_VER_${albumVersion}_0001`,
+                    dateCreated: '2026-10-05T12:00:00Z',
+                    derivatives: { '1': { checksum: 'CHK1', width: 1200, height: 1600 } },
+                  },
+                ],
+          });
+        }
+        if (url.endsWith('/webasseturls')) {
+          return Response.json({
+            items: { CHK1: { url_location: 'cvws.icloud-content.com', url_path: `/B/v${albumVersion}.jpg` } },
+          });
+        }
+        if (url.startsWith('https://cvws.icloud-content.com/B/')) {
+          return new Response(jpg, { status: 200, headers: { 'Content-Type': 'image/jpeg' } });
+        }
+        return new Response('not found', { status: 404 });
+      }),
+    );
+
+    const runFeed = async () => {
+      const waitTasks: Array<Promise<unknown>> = [];
+      const ctx = {
+        ...makeContext({}, { ICLOUD_ALBUM_TOKEN: 'SwrToken' }),
+        waitUntil: (p: Promise<unknown>) => waitTasks.push(p),
+      } as unknown as Parameters<typeof latelyGet>[0];
+      const res = await latelyGet(ctx);
+      const body = (await res.json()) as { source: string; items: Array<{ id: string; src: string }> };
+      return { res, body, waitTasks };
+    };
+
+    const cold = await runFeed();
+    await Promise.all(cold.waitTasks);
+    expect(cold.body.items[0]!.id).toBe('PHOTO_VER_1_0001');
+    expect(webstreamCalls).toBe(1);
+    expect(cachedHeaders.at(-1)?.cc).toBe('public, max-age=86400');
+
+    nowSpy.mockReturnValue(hourStart + 30_000);
+    const fresh = await runFeed();
+    expect(fresh.body.items[0]!.id).toBe('PHOTO_VER_1_0001');
+    expect(fresh.body.items[0]!.src).toBe(cold.body.items[0]!.src);
+    expect(fresh.waitTasks).toHaveLength(0);
+    expect(webstreamCalls).toBe(1);
+
+    nowSpy.mockReturnValue(hourStart + 90_000);
+    const mediaWaits: Array<Promise<unknown>> = [];
+    const mediaRes = await mediaGet({
+      ...makeContext(
+        { id: 'PHOTO_VER_1_0001' },
+        { ICLOUD_ALBUM_TOKEN: 'SwrToken' },
+        `https://shanzid.com${cold.body.items[0]!.src}`,
+        {},
+      ),
+      waitUntil: (p: Promise<unknown>) => mediaWaits.push(p),
+    } as unknown as Parameters<typeof mediaGet>[0]);
+    await Promise.all(mediaWaits);
+    expect(mediaRes.status).toBe(200);
+    expect(webstreamCalls).toBe(1);
+
+    albumVersion = 2;
+    let releaseGate!: () => void;
+    webstreamGate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const staleA = await runFeed();
+    const staleB = await runFeed();
+    expect(staleA.body.items[0]!.id).toBe('PHOTO_VER_1_0001');
+    expect(staleB.body.items[0]!.id).toBe('PHOTO_VER_1_0001');
+    expect(staleA.waitTasks).toHaveLength(1);
+    expect(staleB.waitTasks).toHaveLength(0);
+    webstreamGate = null;
+    releaseGate();
+    await Promise.all(staleA.waitTasks);
+    expect(webstreamCalls).toBe(2);
+
+    const updated = await runFeed();
+    expect(updated.body.items[0]!.id).toBe('PHOTO_VER_2_0001');
+    expect(updated.waitTasks).toHaveLength(0);
+
+    failUpstream = true;
+    nowSpy.mockReturnValue(hourStart + 200_000);
+    const failedBg = await runFeed();
+    expect(failedBg.body.items[0]!.id).toBe('PHOTO_VER_2_0001');
+    expect(failedBg.waitTasks).toHaveLength(1);
+    await Promise.all(failedBg.waitTasks);
+    expect(failedAttempts).toBe(1);
+    expect(errorSpy).toHaveBeenCalled();
+
+    failUpstream = false;
+    emptyAlbum = true;
+    nowSpy.mockReturnValue(hourStart + 260_000);
+    const beforeEmpty = await runFeed();
+    expect(beforeEmpty.body.items[0]!.id).toBe('PHOTO_VER_2_0001');
+    expect(beforeEmpty.waitTasks).toHaveLength(1);
+    await Promise.all(beforeEmpty.waitTasks);
+    expect(cachedHeaders.at(-1)?.cc).toBe('public, max-age=60');
+
+    const afterEmpty = await runFeed();
+    expect(afterEmpty.body.items).toEqual([]);
+    expect(afterEmpty.waitTasks).toHaveLength(0);
   });
 });
 
