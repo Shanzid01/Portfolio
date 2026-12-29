@@ -565,37 +565,42 @@ describe('GET /api/media/[id]', () => {
     expect(unauthWarm.status).toBe(403);
   });
 
-  it('refreshes stale Apple CDN URLs on 403 and returns 404 when a photo was deleted from the album', async () => {
-    vi.stubGlobal('caches', { default: makeFakeEdgeCache() });
-    const jpegBytes = makeJpegWithExif('SECRET');
-    let attempt = 0;
+  it('refreshes stale Apple CDN URLs on 403 and 410 Gone and returns 404 when a photo was deleted from the album', async () => {
+    for (const staleStatus of [403, 410]) {
+      const edgeCache = makeFakeEdgeCache();
+      vi.stubGlobal('caches', { open: async () => edgeCache });
+      const jpegBytes = makeJpegWithExif('SECRET');
+      let attempt = 0;
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        if (url.endsWith('/webstream')) {
-          return Response.json({
-            photos: [{ photoGuid: 'PHOTO_GUID_1234', derivatives: { '1536': { checksum: 'chk_1', width: 1536, height: 2048 } } }],
-          });
-        }
-        if (url.endsWith('/webasseturls')) {
-          attempt++;
-          return Response.json({
-            items: { chk_1: { url_location: 'cvws.icloud-content.com', url_path: attempt === 1 ? '/B/expired.jpg' : '/B/fresh.jpg' } },
-          });
-        }
-        if (url.endsWith('/B/expired.jpg')) return new Response('Expired', { status: 403 });
-        if (url.endsWith('/B/fresh.jpg')) return new Response(jpegBytes, { status: 200 });
-        throw new Error(`Unexpected URL ${url}`);
-      }),
-    );
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url.endsWith('/webstream')) {
+            return Response.json({
+              photos: [{ photoGuid: 'PHOTO_GUID_1234', derivatives: { '1536': { checksum: 'chk_1', width: 1536, height: 2048 } } }],
+            });
+          }
+          if (url.endsWith('/webasseturls')) {
+            attempt++;
+            return Response.json({
+              items: { chk_1: { url_location: 'cvws.icloud-content.com', url_path: attempt === 1 ? '/B/expired.jpg' : '/B/fresh.jpg' } },
+            });
+          }
+          if (url.endsWith('/B/expired.jpg')) return new Response('Expired', { status: staleStatus });
+          if (url.endsWith('/B/fresh.jpg')) return new Response(jpegBytes, { status: 200 });
+          throw new Error(`Unexpected URL ${url}`);
+        }),
+      );
 
-    const retryRes = await mediaGet(
-      makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, await signedUrl('PHOTO_GUID_1234')),
-    );
-    expect(retryRes.status).toBe(200);
-    expect(attempt).toBe(2);
+      const retryRes = await mediaGet(
+        makeContext({ id: 'PHOTO_GUID_1234' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, await signedUrl('PHOTO_GUID_1234')),
+      );
+      expect(retryRes.status).toBe(200);
+      expect(attempt).toBe(2);
+    }
 
+    const deletedCache = makeFakeEdgeCache();
+    vi.stubGlobal('caches', { open: async () => deletedCache });
     let wsCount = 0;
     vi.stubGlobal(
       'fetch',
@@ -619,6 +624,7 @@ describe('GET /api/media/[id]', () => {
       makeContext({ id: 'PHOTO_DEL_9999' }, { ICLOUD_ALBUM_TOKEN: 'tok' }, await signedUrl('PHOTO_DEL_9999')),
     );
     expect(deletedRes.status).toBe(404);
+    expect(wsCount).toBe(2);
   });
 
   it('rejects oversized declared Content-Length and oversized streaming bodies with 413', async () => {

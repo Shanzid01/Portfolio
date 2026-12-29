@@ -350,7 +350,13 @@ export const onRequestGet: PagesFunction<ICloudEnv> = async ({ request, params, 
   let fetched: UpstreamResult;
   try {
     fetched = await fetchValidatedUpstream(upstreamUrl, signal);
-    if (fetched.ok && (fetched.res.status === 401 || fetched.res.status === 403 || fetched.res.status === 404)) {
+    if (
+      fetched.ok &&
+      (fetched.res.status === 401 ||
+        fetched.res.status === 403 ||
+        fetched.res.status === 404 ||
+        fetched.res.status === 410)
+    ) {
       await fetched.res.body?.cancel();
       const freshUrl = await resolveICloudMediaUrl(token, photoGuid, kind, request.url, waitUntil, true);
       if (!freshUrl) return new Response('Media not found', { status: 404 });

@@ -160,14 +160,13 @@ export function formatLatelyColophon(items: readonly LatelyItem[]): string {
     if (!maxYM || key > maxYM.year * 12 + maxYM.month) maxYM = ym;
   }
 
-  if (!minYM || !maxYM) return label;
-  const startMon = MONTH_NAMES[minYM.month]!;
-  const endMon = MONTH_NAMES[maxYM.month]!;
-  if (minYM.year === maxYM.year && minYM.month === maxYM.month) {
-    return `${label} \u00b7 ${endMon} ${maxYM.year}`;
-  }
-  if (minYM.year === maxYM.year) {
-    return `${label} \u00b7 ${startMon}\u2013${endMon} ${maxYM.year}`;
-  }
-  return `${label} \u00b7 ${startMon} ${minYM.year}\u2013${endMon} ${maxYM.year}`;
+  const base =
+    !minYM || !maxYM
+      ? label
+      : minYM.year === maxYM.year && minYM.month === maxYM.month
+        ? `${label} \u00b7 ${MONTH_NAMES[maxYM.month]!} ${maxYM.year}`
+        : minYM.year === maxYM.year
+          ? `${label} \u00b7 ${MONTH_NAMES[minYM.month]!}\u2013${MONTH_NAMES[maxYM.month]!} ${maxYM.year}`
+          : `${label} \u00b7 ${MONTH_NAMES[minYM.month]!} ${minYM.year}\u2013${MONTH_NAMES[maxYM.month]!} ${maxYM.year}`;
+  return `${base} \u00b7 From iCloud`;
 }

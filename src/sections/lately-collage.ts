@@ -170,8 +170,17 @@ export function mountLatelyCollage(motion: MotionController): void {
   function setupCollage(items: readonly LatelyItem[], columns: readonly CollageColumn[]): void {
     scroller!.hidden = false;
     if (colophon) {
-      colophon.textContent = formatLatelyColophon(items);
-      colophon.hidden = !colophon.textContent;
+      const text = formatLatelyColophon(items);
+      const suffix = ' \u00b7 From iCloud';
+      if (text.endsWith(suffix)) {
+        const tail = document.createElement('span');
+        tail.className = 'link-nowrap';
+        tail.textContent = suffix.trimStart();
+        colophon.replaceChildren(`${text.slice(0, -suffix.length)} `, tail);
+      } else {
+        colophon.textContent = text;
+      }
+      colophon.hidden = !text;
     }
     section!.classList.remove('is-empty');
 
