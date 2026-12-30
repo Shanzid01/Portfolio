@@ -16,7 +16,7 @@ interface EagleActor {
 export interface AtmosphereRunner {
   setRunning(next: boolean): void;
   resize(): void;
-  setRailParallax(parallaxPctX: number, parallaxPctY: number, isNearActive: boolean): void;
+  setRailParallax?(parallaxPctX: number, parallaxPctY: number, isNearActive: boolean): void;
   setReducedMotion(reduced: boolean): void;
 }
 
