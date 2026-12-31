@@ -153,7 +153,7 @@ export function createNiftymintsScene(
     const outCount = isCompact ? 9 : 11;
     const outGap = (outHalf * 2) / (outCount - 1);
     const funnelStartHalf = Math.max(halfSpanY * 1.25, h * 0.44);
-    const speedScale = Math.min(1, Math.max(0.28, (leftX - bleedX) / 420));
+    const speedScale = Math.min(1, Math.max(0.52, (leftX - bleedX) / 420));
 
     const drawPhotoStream = (isRight: boolean) => {
       const clipL = isRight ? shX + cw * 1.1 : 0;
