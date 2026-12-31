@@ -9,6 +9,7 @@ import {
 import { isArrowControlFocused, scheduleIdle, type LiveAnnouncer } from '../lib/dom';
 import { isConstrainedNetwork, type MotionController } from '../lib/motion';
 import { createAerialAtmosphere, type AtmosphereRunner } from './aerial-atmosphere';
+import { createNiftymintsScene } from './niftymints-scene';
 
 interface SlideNode {
   card: HTMLElement;
@@ -108,8 +109,13 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
       );
     }
 
-    const canvas = card.querySelector<HTMLCanvasElement>('.plate-atmosphere');
-    const atmosphere = canvas ? createAerialAtmosphere(card, card.querySelector<HTMLImageElement>('img'), canvas, motion.isReduced()) : null;
+    const atmosphereCanvas = card.querySelector<HTMLCanvasElement>('.plate-atmosphere');
+    const asciiCanvas = card.querySelector<HTMLCanvasElement>('.plate-ascii');
+    const atmosphere = atmosphereCanvas
+      ? createAerialAtmosphere(card, card.querySelector<HTMLImageElement>('img'), atmosphereCanvas, motion.isReduced())
+      : asciiCanvas
+        ? createNiftymintsScene(asciiCanvas, motion.isReduced())
+        : null;
     if (plate && atmosphere) plateToAtmosphere.set(plate, atmosphere);
 
     return { card, plate, filterTarget, parallaxLayers, caption, tickBtn, title, video, atmosphere, isMosaic };
@@ -156,10 +162,10 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
     const reduced = motion.isReduced();
     const saveData = isConstrainedNetwork();
     nodes.forEach((node, idx) => {
-      const shouldRun = !reduced && isMediaInView && !document.hidden && idx === activeIdx;
-      node.atmosphere?.setRunning(shouldRun);
+      const isActiveInView = isMediaInView && !document.hidden && idx === activeIdx;
+      node.atmosphere?.setRunning(isActiveInView);
       if (!node.video) return;
-      if (shouldRun && !saveData) {
+      if (!reduced && isActiveInView && !saveData) {
         if (node.video.preload === 'none') node.video.preload = 'metadata';
         if (node.video.paused) node.video.play().catch(() => {});
       } else if (!node.video.paused) {
@@ -189,7 +195,7 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
       if (!reduced) {
         const tx = `translate3d(${v.parallaxX.toFixed(3)}%, ${v.parallaxY.toFixed(3)}%, 0)`;
         for (const layer of node.parallaxLayers) layer.style.transform = tx;
-        node.atmosphere?.setRailParallax(v.parallaxX, v.parallaxY, absO < 0.9);
+        node.atmosphere?.setRailParallax?.(v.parallaxX, v.parallaxY, absO < 0.9);
       } else {
         for (const layer of node.parallaxLayers) layer.style.transform = '';
       }
