@@ -5,6 +5,7 @@ import {
   resolveMediaPlaybackActive,
   resolveSwipeTarget,
   stepCarouselSpring,
+  type MediaVisibilityInput,
 } from '../carousel';
 
 const FOUR_SLIDES = [0, 1000, 2000, 3000] as const;
@@ -334,61 +335,48 @@ describe('computeSlideVisuals', () => {
 });
 
 describe('resolveMediaPlaybackActive', () => {
-  it('stays paused while the card peeks below the Hero fold, starts once framed, and uses hysteresis on scroll away', () => {
-    expect(
-      resolveMediaPlaybackActive({
-        currentlyPlaying: false,
-        intersectionRatio: 0.44,
-        railHeight: 666,
-        viewportHeight: 900,
-      }),
-    ).toBe(false);
+  const phone = { cardHeight: 360, captionExtent: 160, introOffset: 330, viewportHeight: 840, pageTop: 490 };
+  const tablet = { cardHeight: 470, captionExtent: 110, introOffset: 370, viewportHeight: 1180, pageTop: 580 };
+  const landscape = { cardHeight: 370, captionExtent: 120, introOffset: 370, viewportHeight: 390, pageTop: 580 };
 
-    expect(
-      resolveMediaPlaybackActive({
-        currentlyPlaying: false,
-        intersectionRatio: 0.78,
-        railHeight: 760,
-        viewportHeight: 1200,
-      }),
-    ).toBe(false);
+  const at = ({ pageTop, ...layout }: typeof phone, scrollY: number, currentlyPlaying = false): boolean => {
+    const input: MediaVisibilityInput = { ...layout, currentlyPlaying, scrollY, cardTop: pageTop - scrollY };
+    return resolveMediaPlaybackActive(input);
+  };
 
-    expect(
-      resolveMediaPlaybackActive({
-        currentlyPlaying: false,
-        intersectionRatio: 0.9,
-        railHeight: 666,
-        viewportHeight: 900,
-      }),
-    ).toBe(true);
-
-    expect(
-      resolveMediaPlaybackActive({
-        currentlyPlaying: true,
-        intersectionRatio: 0.6,
-        railHeight: 666,
-        viewportHeight: 900,
-      }),
-    ).toBe(true);
-
-    expect(
-      resolveMediaPlaybackActive({
-        currentlyPlaying: true,
-        intersectionRatio: 0.45,
-        railHeight: 666,
-        viewportHeight: 900,
-      }),
-    ).toBe(false);
+  it('waits until both the whole card and its caption are on screen', () => {
+    expect(at(phone, 0)).toBe(false);
+    expect(at(phone, 20)).toBe(false);
+    expect(at(phone, 120)).toBe(false);
+    expect(at(phone, 180)).toBe(true);
   });
 
-  it('relaxes the play threshold on short viewports where the card exceeds 90% of viewport height', () => {
-    expect(
-      resolveMediaPlaybackActive({
-        currentlyPlaying: false,
-        intersectionRatio: 0.7,
-        railHeight: 420,
-        viewportHeight: 440,
-      }),
-    ).toBe(true);
+  it('holds off on tall screens while the intro is still fully visible', () => {
+    expect(at(tablet, 0)).toBe(false);
+    expect(at(tablet, 150)).toBe(false);
+    expect(at(tablet, 220)).toBe(true);
+  });
+
+  it('starts on very tall screens once the card and caption are centered', () => {
+    const portraitMonitor = { ...tablet, viewportHeight: 1400 };
+    expect(at(portraitMonitor, 100)).toBe(false);
+    expect(at(portraitMonitor, 180)).toBe(true);
+  });
+
+  it('keeps playing through small scroll-backs but pauses on return to the top of the page', () => {
+    expect(at(phone, 130, true)).toBe(true);
+    expect(at(phone, 0, true)).toBe(false);
+    expect(at({ ...phone, viewportHeight: 990 }, 0, true)).toBe(false);
+  });
+
+  it('pauses once most of the card has scrolled off the top', () => {
+    expect(at(phone, 620, true)).toBe(true);
+    expect(at(phone, 720, true)).toBe(false);
+    expect(at(phone, 720)).toBe(false);
+  });
+
+  it('still starts when the card and caption cannot fit on a short screen', () => {
+    expect(at(landscape, 400)).toBe(false);
+    expect(at(landscape, 570)).toBe(true);
   });
 });
