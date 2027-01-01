@@ -29,7 +29,7 @@ export interface CollageColumn {
 type Orientation = 'land' | 'tall' | 'port';
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
-const ISO_DATE_RE = /^(\d{4})-(\d{2})-\d{2}$/;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function classifyItem(item: LatelyItem): Orientation {
   const hasDims = Number.isFinite(item.w) && item.w > 0 && Number.isFinite(item.h) && item.h > 0;
@@ -129,30 +129,32 @@ export function packCollageColumns(items: readonly LatelyItem[]): CollageColumn[
   return cols;
 }
 
-function parseYearMonth(item: LatelyItem): { year: number; month: number } | null {
+function parseCaptureDate(item: LatelyItem): number | null {
   const isoMatch = ISO_DATE_RE.exec(item.isoDate || '');
   if (isoMatch) {
     const year = Number(isoMatch[1]);
     const month = Number(isoMatch[2]) - 1;
-    if (year >= 1970 && month >= 0 && month <= 11) return { year, month };
+    if (year >= 1970 && month >= 0 && month <= 11) return Date.UTC(year, month, Number(isoMatch[3]));
   }
-  if (Number.isFinite(item.ts) && item.ts > 0) {
-    const dt = new Date(item.ts);
-    if (!Number.isNaN(dt.getTime())) {
-      return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() };
-    }
-  }
+  if (Number.isFinite(item.ts) && item.ts > 0 && !Number.isNaN(new Date(item.ts).getTime())) return item.ts;
   return null;
 }
 
-export function formatLatelyColophon(items: readonly LatelyItem[]): string {
+function parseYearMonth(item: LatelyItem): { year: number; month: number } | null {
+  const ms = parseCaptureDate(item);
+  if (ms === null) return null;
+  const dt = new Date(ms);
+  return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() };
+}
+
+export function formatLatelyColophon(items: readonly LatelyItem[], withRange = true): string {
   const count = items.length;
   if (!count) return '';
   const label = count === 1 ? '1 moment' : `${count} moments`;
 
   let minYM: { year: number; month: number } | null = null;
   let maxYM: { year: number; month: number } | null = null;
-  for (const item of items) {
+  for (const item of withRange ? items : []) {
     const ym = parseYearMonth(item);
     if (!ym) continue;
     const key = ym.year * 12 + ym.month;
@@ -169,4 +171,34 @@ export function formatLatelyColophon(items: readonly LatelyItem[]): string {
           ? `${label} \u00b7 ${MONTH_NAMES[minYM.month]!}\u2013${MONTH_NAMES[maxYM.month]!} ${maxYM.year}`
           : `${label} \u00b7 ${MONTH_NAMES[minYM.month]!} ${minYM.year}\u2013${MONTH_NAMES[maxYM.month]!} ${maxYM.year}`;
   return `${base} \u00b7 From iCloud`;
+}
+
+export interface CollageTimeline {
+  stops: string[];
+  end: string;
+}
+
+const DAY_PRECISION_SPAN_MS = 75 * 86_400_000;
+
+function formatTimelineDate(ms: number, withDay: boolean): string {
+  const dt = new Date(ms);
+  const month = MONTH_NAMES[dt.getUTCMonth()]!;
+  return withDay ? `${month} ${dt.getUTCDate()}, ${dt.getUTCFullYear()}` : `${month} ${dt.getUTCFullYear()}`;
+}
+
+export function buildCollageTimeline(columns: readonly CollageColumn[]): CollageTimeline | null {
+  const spans = columns.map((col) =>
+    (col.wide ? [col.wide, ...col.items] : col.items).map(parseCaptureDate).filter((ms): ms is number => ms !== null),
+  );
+  const all = spans.flat();
+  if (all.length < 2) return null;
+  const newest = Math.max(...all), oldest = Math.min(...all);
+  const withDay = newest - oldest < DAY_PRECISION_SPAN_MS;
+  let current = newest;
+  const stops = spans.map((span) => {
+    if (span.length) current = Math.min(current, Math.max(...span));
+    return formatTimelineDate(current, withDay);
+  });
+  const end = formatTimelineDate(oldest, withDay);
+  return stops[0] === end ? null : { stops, end };
 }

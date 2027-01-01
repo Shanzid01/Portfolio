@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildCollageTimeline,
   formatLatelyColophon,
   packCollageColumns,
   type LatelyItem,
@@ -170,5 +171,49 @@ describe('formatLatelyColophon', () => {
         makeItem('d', 1000, 1000, '', 1e20),
       ]),
     ).toBe('4 moments \u00b7 From iCloud');
+  });
+});
+
+describe('buildCollageTimeline', () => {
+  const dated = (id: string, iso: string, w = 1330, h = 2364) => makeItem(id, w, h, iso, Date.parse(iso));
+  const timelineOf = (items: LatelyItem[]) => buildCollageTimeline(packCollageColumns(items));
+
+  it('labels columns by month from newest to oldest', () => {
+    expect(timelineOf([dated('b', '2026-07-15'), dated('c', '2025-12-23'), dated('a', '2026-12-18')])).toEqual({
+      stops: ['Dec 2026', 'Jul 2026', 'Dec 2025'],
+      end: 'Dec 2025',
+    });
+  });
+
+  it('ends on the oldest moment even when it shares a column with a newer one', () => {
+    const timeline = timelineOf([dated('a', '2026-12-18'), dated('b', '2026-03-02', 2048, 1536), dated('c', '2026-01-20', 2048, 1536)]);
+    expect(timeline).toEqual({ stops: ['Dec 2026', 'Mar 2026'], end: 'Jan 2026' });
+  });
+
+  it('switches to day precision for albums spanning a few weeks', () => {
+    expect(timelineOf([dated('a', '2026-12-18'), dated('b', '2026-12-02')])).toEqual({
+      stops: ['Dec 18, 2026', 'Dec 2, 2026'],
+      end: 'Dec 2, 2026',
+    });
+  });
+
+  it('carries the previous date through undated columns', () => {
+    const timeline = buildCollageTimeline([
+      { kind: 'col-tall', items: [dated('a', '2026-12-18')] },
+      { kind: 'col-tall', items: [makeItem('x', 1000, 1000, '', 0)] },
+      { kind: 'col-tall', items: [makeItem('b', 1000, 1000, '', Date.UTC(2026, 4, 5))] },
+    ]);
+    expect(timeline?.stops).toEqual(['Dec 2026', 'Dec 2026', 'May 2026']);
+  });
+
+  it('is omitted when there is no span of time to show', () => {
+    expect(timelineOf([])).toBeNull();
+    expect(timelineOf([dated('a', '2026-12-18')])).toBeNull();
+    expect(timelineOf([dated('a', '2026-12-18'), dated('b', '2026-12-18')])).toBeNull();
+    expect(timelineOf([makeItem('a', 1000, 1000, '', 0), makeItem('b', 1000, 1000, '', 0)])).toBeNull();
+  });
+
+  it('lets the colophon leave the date range to the timeline', () => {
+    expect(formatLatelyColophon([dated('a', '2026-12-18'), dated('b', '2026-01-02')], false)).toBe('2 moments \u00b7 From iCloud');
   });
 });
