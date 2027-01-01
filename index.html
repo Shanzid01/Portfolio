@@ -208,8 +208,16 @@
           <p class="lately-note">Outside work, I spend my time playing with my two&nbsp;cats and keeping up with the stock&nbsp;market.</p>
           <p class="lately-note">I also enjoy going on long&nbsp;walks exploring Toronto.</p>
         </div>
-        <div class="collage-scroller" id="collageScroller" tabindex="0" role="region" aria-label="Recent moments from life" hidden>
-          <div class="collage-track" id="collageTrack"></div>
+        <div class="collage-stage" id="collageStage" hidden>
+          <div class="collage-scroller" id="collageScroller" tabindex="0" role="region" aria-label="Recent moments from life, newest first">
+            <div class="collage-track" id="collageTrack"></div>
+          </div>
+          <button class="collage-nav is-prev" id="collagePrev" type="button" aria-label="Newer moments" aria-controls="collageScroller" aria-disabled="true" tabindex="-1">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5 L5.5 8 L10 12.5"/></svg>
+          </button>
+          <button class="collage-nav is-next" id="collageNext" type="button" aria-label="Older moments" aria-controls="collageScroller" aria-disabled="true" tabindex="-1">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 L10.5 8 L6 12.5"/></svg>
+          </button>
         </div>
         <div class="spine">
           <p class="collage-colophon" id="collageColophon" hidden></p>

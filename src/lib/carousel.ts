@@ -37,14 +37,19 @@ export interface SlideVisuals {
 
 export interface MediaVisibilityInput {
   currentlyPlaying: boolean;
-  intersectionRatio: number;
-  railHeight: number;
+  cardTop: number;
+  cardHeight: number;
+  captionExtent: number;
+  introOffset: number;
+  scrollY: number;
   viewportHeight: number;
 }
 
-const MEDIA_PLAY_RATIO = 0.88;
-const MEDIA_PLAY_SHORT_VIEWPORT_RATIO = 0.65;
+const MEDIA_EDGE_TOLERANCE = 4;
+const MEDIA_MAX_FILL = 0.94;
+const MEDIA_MIN_VISIBLE_RATIO = 0.85;
 const MEDIA_PAUSE_RATIO = 0.5;
+const MEDIA_RETURN_SLACK = 0.12;
 
 export const clamp = (value: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, value));
@@ -55,11 +60,26 @@ export function smoothstep(edge0: number, edge1: number, value: number): number 
   return t * t * (3 - 2 * t);
 }
 
+function resolveMediaStartTop(input: MediaVisibilityInput): number {
+  const { cardHeight, captionExtent, introOffset, viewportHeight } = input;
+  const blockHeight = cardHeight + captionExtent;
+  const fullyVisibleTop = viewportHeight - Math.min(blockHeight, viewportHeight * MEDIA_MAX_FILL);
+  const centeredTop = (viewportHeight - blockHeight) / 2;
+  return Math.min(fullyVisibleTop, Math.max(centeredTop, introOffset));
+}
+
 export function resolveMediaPlaybackActive(input: MediaVisibilityInput): boolean {
-  const shortViewport = input.viewportHeight > 0 && input.railHeight > input.viewportHeight * 0.9;
-  const playRatio = shortViewport ? MEDIA_PLAY_SHORT_VIEWPORT_RATIO : MEDIA_PLAY_RATIO;
-  if (input.currentlyPlaying) return input.intersectionRatio >= MEDIA_PAUSE_RATIO;
-  return input.intersectionRatio >= playRatio;
+  const { currentlyPlaying, cardTop, cardHeight, scrollY, viewportHeight } = input;
+  if (cardHeight <= 0 || viewportHeight <= 0) return false;
+  const visibleHeight = Math.min(cardTop + cardHeight, viewportHeight) - Math.max(cardTop, 0);
+  const visibleRatio = visibleHeight / Math.min(cardHeight, viewportHeight);
+  const startTop = resolveMediaStartTop(input);
+
+  if (!currentlyPlaying) return cardTop <= startTop + MEDIA_EDGE_TOLERANCE && visibleRatio >= MEDIA_MIN_VISIBLE_RATIO;
+
+  const roomAbove = cardTop + scrollY - startTop;
+  const slack = clamp(roomAbove / 2, MEDIA_EDGE_TOLERANCE, Math.max(MEDIA_EDGE_TOLERANCE, viewportHeight * MEDIA_RETURN_SLACK));
+  return cardTop <= startTop + slack && visibleRatio >= MEDIA_PAUSE_RATIO;
 }
 
 export function stepCarouselSpring(pos: number, vel: number, dest: number, dtSeconds: number): SpringStepResult {

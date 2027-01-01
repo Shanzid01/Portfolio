@@ -174,6 +174,26 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
     });
   }
 
+  const introText = document.querySelector<HTMLElement>('.intro-body');
+  const captionBar = captionStage.parentElement ?? captionStage;
+
+  function updateMediaVisibility(): void {
+    const card = rail!.getBoundingClientRect();
+    const captionBottom = captionBar.getBoundingClientRect().top + captionStage!.offsetHeight;
+    const next = resolveMediaPlaybackActive({
+      currentlyPlaying: isMediaInView,
+      cardTop: card.top,
+      cardHeight: card.height,
+      captionExtent: Math.max(0, captionBottom - card.bottom),
+      introOffset: introText ? card.top - introText.getBoundingClientRect().top : Number.POSITIVE_INFINITY,
+      scrollY: window.scrollY,
+      viewportHeight: window.innerHeight || 0,
+    });
+    if (next === isMediaInView) return;
+    isMediaInView = next;
+    syncMediaPlayback();
+  }
+
   function renderVisuals(): void {
     if (visualRaf) { cancelAnimationFrame(visualRaf); visualRaf = 0; }
     if (!railVw) measureLayout();
@@ -529,7 +549,12 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
     if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || (e.shiftKey && e.deltaY !== 0)) cancelGlide();
   }, { passive: true });
   rail.addEventListener('touchstart', () => cancelGlide(), { passive: true });
-  window.addEventListener('scroll', () => { if (isRailOnScreen && !motion.isReduced()) { updateRailScrollY(); scheduleVisuals(); } }, { passive: true });
+  window.addEventListener('scroll', () => {
+    if (!isRailOnScreen) return;
+    updateMediaVisibility();
+    if (!motion.isReduced()) { updateRailScrollY(); scheduleVisuals(); }
+  }, { passive: true });
+  window.addEventListener('resize', updateMediaVisibility, { passive: true });
 
   let lastRailWidth = 0;
   const ro = new ResizeObserver((entries) => {
@@ -564,19 +589,13 @@ export function mountWorkGallery(motion: MotionController, announce: LiveAnnounc
 
   new IntersectionObserver(
     (entries) => {
-      const entry = entries[0];
+      const entry = entries[entries.length - 1];
       if (!entry) return;
       isRailOnScreen = entry.isIntersecting;
       isRailKeyboardInView = entry.intersectionRatio >= 0.5;
-      isMediaInView = resolveMediaPlaybackActive({
-        currentlyPlaying: isMediaInView,
-        intersectionRatio: entry.intersectionRatio,
-        railHeight: entry.boundingClientRect.height,
-        viewportHeight: window.innerHeight || 0,
-      });
-      syncMediaPlayback();
+      updateMediaVisibility();
     },
-    { threshold: [0, 0.05, 0.5, 0.65, 0.88, 0.95] },
+    { threshold: [0, 0.5] },
   ).observe(rail);
   document.addEventListener('visibilitychange', syncMediaPlayback);
   motion.subscribe((reduced) => {

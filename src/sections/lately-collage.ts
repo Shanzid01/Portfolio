@@ -1,5 +1,6 @@
 import { clamp, stepCarouselSpring } from '../lib/carousel';
 import {
+  buildCollageTimeline,
   formatLatelyColophon,
   packCollageColumns,
   type CollageColumn,
@@ -154,23 +155,46 @@ function buildColumnEl(
   return el;
 }
 
+function createTimeline(start: string, end: string) {
+  const el = document.createElement('div');
+  el.className = 'collage-timeline';
+  el.setAttribute('aria-hidden', 'true');
+  const current = document.createElement('span');
+  current.className = 'timeline-now';
+  current.textContent = start;
+  const rail = document.createElement('span');
+  rail.className = 'timeline-rail';
+  const thumb = document.createElement('span');
+  thumb.className = 'timeline-thumb';
+  rail.append(thumb);
+  const last = document.createElement('span');
+  last.className = 'timeline-end';
+  last.textContent = end;
+  el.append(current, last, rail);
+  return { el, current, last, rail, thumb };
+}
+
 export function mountLatelyCollage(motion: MotionController): void {
   const section = document.getElementById('latelySection');
+  const stage = document.getElementById('collageStage');
+  const prevBtn = document.getElementById('collagePrev') as HTMLButtonElement | null;
+  const nextBtn = document.getElementById('collageNext') as HTMLButtonElement | null;
   const scroller = document.getElementById('collageScroller');
   const track = document.getElementById('collageTrack');
   const colophon = document.getElementById('collageColophon');
-  if (!section || !scroller || !track) return;
+  if (!section || !stage || !scroller || !track || !prevBtn || !nextBtn) return;
 
   const hideScroller = () => {
-    scroller.hidden = true;
+    stage.hidden = true;
     if (colophon) colophon.hidden = true;
     section.classList.add('is-empty');
   };
 
   function setupCollage(items: readonly LatelyItem[], columns: readonly CollageColumn[]): void {
-    scroller!.hidden = false;
-    if (colophon) {
-      const text = formatLatelyColophon(items);
+    stage!.hidden = false;
+    const renderColophon = (withRange: boolean) => {
+      if (!colophon) return;
+      const text = formatLatelyColophon(items, withRange);
       const suffix = ' \u00b7 From iCloud';
       if (text.endsWith(suffix)) {
         const tail = document.createElement('span');
@@ -181,7 +205,7 @@ export function mountLatelyCollage(motion: MotionController): void {
         colophon.textContent = text;
       }
       colophon.hidden = !text;
-    }
+    };
     section!.classList.remove('is-empty');
 
     let isVisible = false;
@@ -237,10 +261,14 @@ export function mountLatelyCollage(motion: MotionController): void {
         });
     };
 
-    const frag = document.createDocumentFragment();
     const counter = { value: 0 };
-    for (const col of columns) frag.append(buildColumnEl(col, counter, mediaMap, refreshSignedUrls));
-    track!.replaceChildren(frag);
+    const columnEls = columns.map((col) => buildColumnEl(col, counter, mediaMap, refreshSignedUrls));
+    track!.replaceChildren(...columnEls);
+
+    const timeline = buildCollageTimeline(columns);
+    const timelineEl = timeline ? createTimeline(timeline.stops[0]!, timeline.end) : null;
+    if (timelineEl) stage!.prepend(timelineEl.el);
+    renderColophon(!timelineEl);
 
     const visibleVideos = new Set<HTMLVideoElement>();
     const canPlayVideos = () => isVisible && !document.hidden && !motion.isReduced() && !isConstrainedNetwork();
@@ -346,18 +374,128 @@ export function mountLatelyCollage(motion: MotionController): void {
       springRaf = requestAnimationFrame(springFrame);
     };
 
+    const touchFirst = window.matchMedia('(pointer: coarse)');
+    let nativeTarget: number | null = null;
+    let nativeTimer = 0;
+    let stops: number[] = [];
+    let trackSpan = 0, railWidth = 0, thumbWidth = 0, labelWidth = 0, endWidth = 0, thumbX = 0, labelX = 0, shownLabel = '';
+
+    const maxScrollLeft = () => Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
+    const clearNativeTarget = () => {
+      nativeTarget = null;
+      window.clearTimeout(nativeTimer);
+    };
+
+    const setNavEnabled = (btn: HTMLButtonElement, enabled: boolean) => {
+      if ((btn.getAttribute('aria-disabled') === 'false') === enabled) return;
+      if (!enabled && document.activeElement === btn) scroller!.focus({ preventScroll: true });
+      btn.setAttribute('aria-disabled', String(!enabled));
+      btn.tabIndex = enabled ? 0 : -1;
+    };
+
+    const syncTimeline = (maxScroll: number) => {
+      if (!timeline || !timelineEl || !railWidth) return;
+      const progress = maxScroll > 2 ? clamp(scroller!.scrollLeft / maxScroll, 0, 1) : 0;
+      const probe = progress * maxScroll + Math.max(0, trackSpan - maxScroll) * progress ** 3 + 24;
+      let idx = 0;
+      while (idx + 1 < stops.length && stops[idx + 1]! <= probe + 1) idx++;
+      const label = progress > 0.99 ? timeline.end : timeline.stops[idx]!;
+      if (label !== shownLabel) {
+        shownLabel = label;
+        timelineEl.current.textContent = label;
+        labelWidth = timelineEl.current.offsetWidth;
+      }
+      thumbX = progress * (railWidth - thumbWidth);
+      labelX = Math.min(thumbX, Math.max(0, railWidth - labelWidth));
+      const gap = railWidth - endWidth - (labelX + labelWidth);
+      timelineEl.thumb.style.transform = `translate3d(${thumbX.toFixed(1)}px, 0, 0)`;
+      timelineEl.current.style.transform = `translate3d(${labelX.toFixed(1)}px, 0, 0)`;
+      timelineEl.last.style.opacity = clamp((gap - 12) / 36, 0, 1).toFixed(2);
+    };
+
+    let swipe: { from: number; touching: boolean; learned: boolean } | null = null;
+    let swipeSettleTimer = 0, navRetired = false;
+
+    const syncNav = () => {
+      const maxScroll = maxScrollLeft();
+      syncTimeline(maxScroll);
+      const pos = scroller!.scrollLeft;
+      const canNav = maxScroll > 2 && !navRetired;
+      setNavEnabled(prevBtn!, canNav && pos > 2);
+      setNavEnabled(nextBtn!, canNav && pos < maxScroll - 2);
+    };
+
+    const endSwipe = () => {
+      window.clearTimeout(swipeSettleTimer);
+      if (swipe?.learned) {
+        navRetired = true;
+        stage!.classList.add('is-nav-retired');
+        syncNav();
+      }
+      swipe = null;
+    };
+
+    const trackSwipe = () => {
+      if (!swipe) return;
+      const maxScroll = maxScrollLeft();
+      const travel = Math.abs(clamp(scroller!.scrollLeft, 0, maxScroll) - swipe.from);
+      if (travel >= Math.min(120, scroller!.clientWidth * 0.3, maxScroll * 0.6)) swipe.learned = true;
+      if (swipe.touching) return;
+      window.clearTimeout(swipeSettleTimer);
+      swipeSettleTimer = window.setTimeout(endSwipe, 250);
+    };
+
+    const measureStops = () => {
+      const origin = columnEls[0]?.getBoundingClientRect().left ?? 0;
+      stops = columnEls.map((el) => el.getBoundingClientRect().left - origin);
+      trackSpan = stops[stops.length - 1] ?? 0;
+      if (timelineEl) {
+        const scrollable = maxScrollLeft() > 2;
+        if (timelineEl.el.hidden === scrollable) {
+          timelineEl.el.hidden = !scrollable;
+          renderColophon(!scrollable);
+        }
+        railWidth = timelineEl.rail.clientWidth;
+        thumbWidth = clamp((railWidth * scroller!.clientWidth) / Math.max(1, scroller!.scrollWidth), 24, Math.max(24, railWidth));
+        timelineEl.thumb.style.width = `${thumbWidth.toFixed(1)}px`;
+        labelWidth = timelineEl.current.offsetWidth;
+        endWidth = timelineEl.last.offsetWidth;
+      }
+      syncNav();
+    };
+
+    const stepTarget = (base: number, dir: -1 | 1, maxScroll: number) => {
+      const reach = Math.max(220, scroller!.clientWidth * 0.8);
+      const limit = base + dir * reach;
+      if (dir > 0 && limit >= maxScroll - reach * 0.25) return maxScroll;
+      if (dir < 0 && limit <= reach * 0.25) return 0;
+      let snapped = limit, best = Infinity;
+      for (const x of stops) {
+        const travel = (x - base) * dir, miss = Math.abs(travel - reach);
+        if (travel > reach * 0.4 && travel < scroller!.clientWidth && miss < best) { best = miss; snapped = x; }
+      }
+      return clamp(snapped, 0, maxScroll);
+    };
+
     const stepBy = (dir: -1 | 1) => {
+      endSwipe();
       stopCoast();
       clearHover();
       setActiveDateTile(null);
-      const maxScroll = Math.max(0, scroller!.scrollWidth - scroller!.clientWidth);
+      const maxScroll = maxScrollLeft();
       if (maxScroll <= 2) return;
-      const dist = Math.max(220, Math.round(scroller!.clientWidth * 0.72));
-      const base = springTarget ?? scroller!.scrollLeft;
-      const target = clamp(base + dir * dist, 0, maxScroll);
+      const base = springTarget ?? nativeTarget ?? scroller!.scrollLeft;
+      const target = stepTarget(base, dir, maxScroll);
       if (motion.isReduced()) {
         stopSpring();
         scroller!.scrollLeft = target;
+        return;
+      }
+      if (touchFirst.matches) {
+        clearNativeTarget();
+        nativeTarget = target;
+        nativeTimer = window.setTimeout(clearNativeTarget, 1200);
+        scroller!.scrollTo({ left: target, behavior: 'smooth' });
         return;
       }
       if (springTarget === null) {
@@ -425,10 +563,31 @@ export function mountLatelyCollage(motion: MotionController): void {
 
     scroller!.addEventListener('pointerleave', clearHover);
 
+    let navIdleTimer = 0, navIntroduced = false;
+    const wakeNav = (holdMs = 2000) => {
+      if (!navIdleTimer) stage!.classList.add('is-nav-awake');
+      window.clearTimeout(navIdleTimer);
+      navIdleTimer = window.setTimeout(() => {
+        navIdleTimer = 0;
+        stage!.classList.remove('is-nav-awake');
+      }, holdMs);
+    };
+    let lastMouseX = -1, lastMouseY = -1;
+    stage!.addEventListener('pointermove', (e) => {
+      if (e.pointerType !== 'mouse' || (e.clientX === lastMouseX && e.clientY === lastMouseY)) return;
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+      wakeNav();
+    }, { passive: true });
+
     scroller!.addEventListener(
       'scroll',
       () => {
         if (activeDateTile && Math.abs(scroller!.scrollLeft - activeDateScrollLeft) > 8) setActiveDateTile(null);
+        if (nativeTarget !== null && Math.abs(scroller!.scrollLeft - nativeTarget) < 2) clearNativeTarget();
+        trackSwipe();
+        syncNav();
+        if (!navRetired) wakeNav();
       },
       { passive: true },
     );
@@ -451,7 +610,70 @@ export function mountLatelyCollage(motion: MotionController): void {
       }
     }
 
-    scroller!.addEventListener('touchstart', () => { stopCoast(); stopSpring(); }, { passive: true });
+    scroller!.addEventListener('touchstart', (e) => {
+      stopCoast(); stopSpring(); clearNativeTarget();
+      if (!touchFirst.matches || navRetired) return;
+      window.clearTimeout(swipeSettleTimer);
+      if (e.touches.length > 1) { endSwipe(); return; }
+      swipe = { from: clamp(scroller!.scrollLeft, 0, maxScrollLeft()), touching: true, learned: swipe?.learned ?? false };
+    }, { passive: true });
+    const releaseSwipe = (e: TouchEvent) => {
+      if (!swipe || e.touches.length) return;
+      swipe.touching = false;
+      trackSwipe();
+    };
+    scroller!.addEventListener('touchend', releaseSwipe, { passive: true });
+    scroller!.addEventListener('touchcancel', releaseSwipe, { passive: true });
+
+    for (const [btn, dir] of [[prevBtn!, -1], [nextBtn!, 1]] as const) {
+      btn.addEventListener('click', () => {
+        if (btn.getAttribute('aria-disabled') !== 'true') stepBy(dir);
+      });
+    }
+    if (timelineEl) {
+      let scrub: { id: number; x: number; y: number; grab: number; from: number; active: boolean } | null = null;
+      const railX = (clientX: number) => clientX - timelineEl.rail.getBoundingClientRect().left;
+      const scrubTo = (clientX: number) => {
+        if (!scrub) return;
+        scroller!.scrollLeft = clamp((railX(clientX) - scrub.grab) / Math.max(1, railWidth - thumbWidth), 0, 1) * maxScrollLeft();
+      };
+      const beginScrub = (clientX: number) => {
+        if (!scrub) return;
+        scrub.active = true;
+        endSwipe(); stopCoast(); stopSpring(); clearNativeTarget(); clearHover(); setActiveDateTile(null);
+        timelineEl.el.classList.add('is-scrubbing');
+        scrubTo(clientX);
+      };
+      timelineEl.el.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || scrub) return;
+        const x = railX(e.clientX);
+        const onHandle = x >= Math.min(thumbX, labelX) - 8 && x <= Math.max(thumbX + thumbWidth, labelX + labelWidth) + 8;
+        scrub = { id: e.pointerId, x: e.clientX, y: e.clientY, grab: onHandle ? x - thumbX : thumbWidth / 2, from: scroller!.scrollLeft, active: false };
+        timelineEl.el.setPointerCapture(e.pointerId);
+        if (e.pointerType === 'mouse') beginScrub(e.clientX);
+      });
+      timelineEl.el.addEventListener('pointermove', (e) => {
+        if (e.pointerId !== scrub?.id) return;
+        if (scrub.active) { scrubTo(e.clientX); return; }
+        const dx = Math.abs(e.clientX - scrub.x), dy = Math.abs(e.clientY - scrub.y);
+        if (Math.hypot(dx, dy) < 10) return;
+        if (dx > dy * 1.5) beginScrub(e.clientX);
+        else scrub = null;
+      });
+      const endScrub = (e: PointerEvent) => {
+        if (e.pointerId !== scrub?.id) return;
+        if (!scrub.active && e.type === 'pointerup') beginScrub(e.clientX);
+        if (scrub.active && e.type === 'pointercancel') scroller!.scrollLeft = scrub.from;
+        scrub = null;
+        timelineEl.el.classList.remove('is-scrubbing');
+      };
+      for (const evt of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) timelineEl.el.addEventListener(evt, endScrub);
+      document.fonts?.ready.then(measureStops);
+    }
+
+    const layoutObserver = new ResizeObserver(measureStops);
+    layoutObserver.observe(track!);
+    layoutObserver.observe(scroller!);
 
     scroller!.addEventListener('pointerdown', (e) => {
       if (e.pointerType !== 'mouse' || e.button !== 0) return;
@@ -508,7 +730,7 @@ export function mountLatelyCollage(motion: MotionController): void {
     );
 
     document.addEventListener('keydown', (e) => {
-      if ((!isKeyboardInView && document.activeElement !== scroller) || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if ((!isKeyboardInView && !stage!.contains(document.activeElement)) || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if ((e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') || isArrowControlFocused()) return;
       e.preventDefault();
       stepBy(e.key === 'ArrowRight' ? 1 : -1);
@@ -520,7 +742,15 @@ export function mountLatelyCollage(motion: MotionController): void {
         if (!entry) return;
         isVisible = entry.isIntersecting;
         isKeyboardInView = entry.intersectionRatio >= 0.5;
-        if (!isVisible) setActiveDateTile(null);
+        if (isKeyboardInView && !navIntroduced) {
+          navIntroduced = true;
+          wakeNav(3000);
+        }
+        if (!isVisible) {
+          setActiveDateTile(null);
+          const focused = document.activeElement;
+          if (focused === prevBtn || focused === nextBtn || (focused === scroller && !scroller!.matches(':focus-visible'))) (focused as HTMLElement).blur();
+        }
         syncVideos();
       },
       { threshold: [0.05, 0.5], rootMargin: '120px 0px' },
