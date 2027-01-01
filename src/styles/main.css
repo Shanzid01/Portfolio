@@ -712,6 +712,7 @@ html.fonts-ready .h-word { animation: wordSettle 0.72s var(--ease-out-expo) var(
 }
 
 .collage-nav[aria-disabled='true'] { visibility: hidden; transition: opacity 200ms ease, transform 200ms ease, visibility 0s 200ms; }
+.collage-stage.is-nav-retired .collage-nav[aria-disabled='true'] { transition: opacity 600ms ease, transform 600ms var(--ease-out-expo), visibility 0s 600ms; }
 .collage-nav.is-prev[aria-disabled='true'] { --nav-shift: -6px; }
 .collage-nav.is-next[aria-disabled='true'] { --nav-shift: 6px; }
 

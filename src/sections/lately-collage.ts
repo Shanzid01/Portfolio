@@ -413,12 +413,36 @@ export function mountLatelyCollage(motion: MotionController): void {
       timelineEl.last.style.opacity = clamp((gap - 12) / 36, 0, 1).toFixed(2);
     };
 
+    let swipe: { from: number; touching: boolean; learned: boolean } | null = null;
+    let swipeSettleTimer = 0, navRetired = false;
+
     const syncNav = () => {
       const maxScroll = maxScrollLeft();
       syncTimeline(maxScroll);
       const pos = scroller!.scrollLeft;
-      setNavEnabled(prevBtn!, maxScroll > 2 && pos > 2);
-      setNavEnabled(nextBtn!, maxScroll > 2 && pos < maxScroll - 2);
+      const canNav = maxScroll > 2 && !navRetired;
+      setNavEnabled(prevBtn!, canNav && pos > 2);
+      setNavEnabled(nextBtn!, canNav && pos < maxScroll - 2);
+    };
+
+    const endSwipe = () => {
+      window.clearTimeout(swipeSettleTimer);
+      if (swipe?.learned) {
+        navRetired = true;
+        stage!.classList.add('is-nav-retired');
+        syncNav();
+      }
+      swipe = null;
+    };
+
+    const trackSwipe = () => {
+      if (!swipe) return;
+      const maxScroll = maxScrollLeft();
+      const travel = Math.abs(clamp(scroller!.scrollLeft, 0, maxScroll) - swipe.from);
+      if (travel >= Math.min(120, scroller!.clientWidth * 0.3, maxScroll * 0.6)) swipe.learned = true;
+      if (swipe.touching) return;
+      window.clearTimeout(swipeSettleTimer);
+      swipeSettleTimer = window.setTimeout(endSwipe, 250);
     };
 
     const measureStops = () => {
@@ -454,6 +478,7 @@ export function mountLatelyCollage(motion: MotionController): void {
     };
 
     const stepBy = (dir: -1 | 1) => {
+      endSwipe();
       stopCoast();
       clearHover();
       setActiveDateTile(null);
@@ -560,8 +585,9 @@ export function mountLatelyCollage(motion: MotionController): void {
       () => {
         if (activeDateTile && Math.abs(scroller!.scrollLeft - activeDateScrollLeft) > 8) setActiveDateTile(null);
         if (nativeTarget !== null && Math.abs(scroller!.scrollLeft - nativeTarget) < 2) clearNativeTarget();
+        trackSwipe();
         syncNav();
-        wakeNav();
+        if (!navRetired) wakeNav();
       },
       { passive: true },
     );
@@ -584,7 +610,20 @@ export function mountLatelyCollage(motion: MotionController): void {
       }
     }
 
-    scroller!.addEventListener('touchstart', () => { stopCoast(); stopSpring(); clearNativeTarget(); }, { passive: true });
+    scroller!.addEventListener('touchstart', (e) => {
+      stopCoast(); stopSpring(); clearNativeTarget();
+      if (!touchFirst.matches || navRetired) return;
+      window.clearTimeout(swipeSettleTimer);
+      if (e.touches.length > 1) { endSwipe(); return; }
+      swipe = { from: clamp(scroller!.scrollLeft, 0, maxScrollLeft()), touching: true, learned: swipe?.learned ?? false };
+    }, { passive: true });
+    const releaseSwipe = (e: TouchEvent) => {
+      if (!swipe || e.touches.length) return;
+      swipe.touching = false;
+      trackSwipe();
+    };
+    scroller!.addEventListener('touchend', releaseSwipe, { passive: true });
+    scroller!.addEventListener('touchcancel', releaseSwipe, { passive: true });
 
     for (const [btn, dir] of [[prevBtn!, -1], [nextBtn!, 1]] as const) {
       btn.addEventListener('click', () => {
@@ -601,7 +640,7 @@ export function mountLatelyCollage(motion: MotionController): void {
       const beginScrub = (clientX: number) => {
         if (!scrub) return;
         scrub.active = true;
-        stopCoast(); stopSpring(); clearNativeTarget(); clearHover(); setActiveDateTile(null);
+        endSwipe(); stopCoast(); stopSpring(); clearNativeTarget(); clearHover(); setActiveDateTile(null);
         timelineEl.el.classList.add('is-scrubbing');
         scrubTo(clientX);
       };
